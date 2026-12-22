@@ -1,0 +1,28 @@
+# Virtual environments
+.venv/
+.venv-moku/
+venv/
+env/
+
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Temporary CSV writes and OS/Office lock files
+*.csv.tmp
+*.json.tmp
+~$*
+.DS_Store
+Thumbs.db
+
+# Runtime acquisition outputs, raw data, reports, and sweep plots
+work results/lockin_only/
+work results/reports/
+work results/sweep_plots/
+work results/*.csv
+

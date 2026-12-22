@@ -1,0 +1,4 @@
+# Development and automated testing dependencies
+-r requirements.txt
+
+pytest>=8.0          # verified: 9.2.0

@@ -1,0 +1,230 @@
+# User Guide — Moku:Go Lock-In Harmonic Acquisition
+
+This guide walks you step by step from opening this project on a fresh Windows PC to capturing, inspecting, and exporting `1f`/`2f` Lock-In harmonic data.
+
+---
+
+## Table of Contents
+1. [Hardware Setup](#1-hardware-setup)
+2. [Software Installation](#2-software-installation)
+3. [Verifying Connectivity](#3-verifying-connectivity)
+4. [Running a Capture (GUI Walkthrough)](#4-running-a-capture-gui-walkthrough)
+5. [GUI Controls & Navigation](#5-gui-controls--navigation)
+6. [Understanding the Output Files & CSV Schemas](#6-understanding-the-output-files--csv-schemas)
+7. [Changing Acquisition Parameters](#7-changing-acquisition-parameters)
+8. [Troubleshooting](#8-troubleshooting)
+9. [Running Automated Tests](#9-running-automated-tests)
+
+---
+
+## 1. Hardware Setup
+
+```mermaid
+flowchart LR
+    GEN["External Waveform Generator"] -->|"BNC Cable (keep peak in -5 V to +5 V)"| IN1["Moku:Go Input 1"]
+    MOKU["Moku:Go"] ---|"USB-C / Ethernet / Wi-Fi"| PC["Windows PC"]
+```
+
+1. **Power on the Moku:Go** and connect it to your computer via USB-C, Ethernet, or Wi-Fi.
+2. **Connect your external waveform generator** to **Moku:Go Input 1** using a BNC cable.
+   - Ensure the **Input 1 peak voltage is between `-5 V` and `+5 V`**. Trigger calibration will abort with a `RuntimeError` if the measured peak falls outside this range.
+   - Close the **Moku desktop app** (or release device ownership from it) before starting Python acquisition; otherwise the Moku app may reclaim ownership mid-run (`Connection has been taken by Moku GUI user...`).
+3. **Note the Moku IP address** — you can find it using `mokucli list`.
+
+> **Note:** The active GUIs do **not** generate a signal internally. Only the historical scripts in `legacy/` (`sin_plus_ramp_run.py`, `lockin_capture_run.py`) and the loopback hardware check (`Test/moku_run.py`) use Output 1.
+
+---
+
+## 2. Software Installation
+
+Open **PowerShell** in the project root folder (`moku-photonics-lab`):
+
+1. **Confirm Python 3.11+ is installed:**
+   ```powershell
+   python --version
+   ```
+   (Verified with Python `3.12.10`. On Windows, ensure the "tcl/tk and IDLE" option was checked in the Python installer so Tkinter is available.)
+
+2. **Create and activate the virtual environment:**
+   ```powershell
+   python -m venv .venv-moku
+   .\.venv-moku\Scripts\Activate.ps1
+   ```
+   If PowerShell blocks script execution, run:
+   ```powershell
+   Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+   ```
+
+3. **Install dependencies:**
+   ```powershell
+   python -m pip install --upgrade pip
+   python -m pip install -r requirements-dev.txt
+   ```
+   (Use `-r requirements.txt` if you do not need `pytest`.)
+
+4. **Ensure `mokucli` is installed and accessible:**
+   ```powershell
+   mokucli --version
+   ```
+   If `mokucli` is not on your `PATH`, point to it explicitly:
+   ```powershell
+   $env:MOKU_CLI_PATH = "C:\path\to\mokucli.exe"
+   ```
+
+---
+
+## 3. Verifying Connectivity
+
+1. **Offline unit tests (fast sanity check, no Moku required):**
+   ```powershell
+   python -m pytest
+   ```
+   Expected result: all tests pass.
+
+2. **Optional hardware check (requires live Moku:Go):**
+   ```powershell
+   $env:MOKU_IP = "<MOKU_IP>"
+   python -m Test.moku_run
+   ```
+   This tests instrument deploy/release, WaveGen→Scope loopback (requires a temporary **Output 1 → Input 1** BNC cable), and Multi-Instrument Mode. Disconnect the loopback cable and reconnect your external generator to Input 1 before running the main GUI.
+
+---
+
+## 4. Running a Capture (GUI Walkthrough)
+
+### Choosing the right script
+- **Use `final_gui_and_acquisition_avg.py`** when you want **rolling averages** (1–100 frames), side-by-side raw vs. averaged plots, and periodic 100-frame raw CSV dumps.
+- **Use `unavg.py`** when you want the **fastest disk writes** with a single unaveraged `1f.csv`, `2f.csv`, and `input.csv` inside each timestamp folder.
+
+### Step-by-step capture
+1. Activate the environment if not already active:
+   ```powershell
+   .\.venv-moku\Scripts\Activate.ps1
+   ```
+2. Start the GUI:
+   ```powershell
+   # Averaged mode (default 100-frame rolling average, flush raw dumps every 10 cycles)
+   python final_gui_and_acquisition_avg.py
+
+   # Or with custom CLI options:
+   python final_gui_and_acquisition_avg.py --ip-address <MOKU_IP> --average-frames 25 --window-write-every 5
+
+   # Or unaveraged folder-only mode:
+   python unavg.py --ip-address <MOKU_IP>
+   ```
+3. Confirm the **Moku IP** field matches your device (e.g., `<MOKU_IP>`).
+4. *(Averaged mode only)* Set **Avg Window** between `1` and `100` before starting.
+5. Click **Start Capture**:
+   - The worker thread connects to the `LockInAmp` and configures the frontend, filter, Polar R output, monitors, timebase, and initial Auto trigger.
+   - It captures one unsaved calibration frame on Input 1, reads its peak voltage, sets a rising-edge trigger on `ProbeA` at that peak, and discards a settling frame.
+   - It then loops serially: **8 kHz (`1f`) → 16 kHz (`2f`)**, discarding a settling frame after every LO switch.
+   - Live traces appear in **millivolts (`mV`)** with red peak markers and per-graph telemetry headers (`Peak`, `t_peak`, `Freq`).
+6. Watch the **top-right timing banner** for running mean acquisition times (`IN`, `1f`, `2f`, and `Latest`).
+7. Click **Stop** (or close the window) to finish cleanly:
+   - The current cycle completes.
+   - Pending 100-frame raw CSV dumps are flushed (averaged mode).
+   - Moku:Go ownership is released cleanly.
+   - `timing_summary.csv` and `timing_summary.json` are written under `work results\lockin_only\`.
+
+> **Back up important data!** Only the **100 most recent timestamp folders** are kept in `work results\lockin_only\`. Older folders are deleted automatically during capture. Copy out any folders you want to keep before starting a new long session.
+
+---
+
+## 5. GUI Controls & Navigation
+
+| Control | Function |
+|---|---|
+| `Moku IP` | Target Moku:Go IP address (reads from `$env:MOKU_IP` if set; required before starting). |
+| `Avg Window` | Rolling average length (`1–100` frames; averaged GUI only). |
+| `Start Capture` | Starts background Lock-In acquisition thread and resets the timing tracker. |
+| `Stop` | Signals the worker to exit after the current cycle, flush buffers, and release hardware. |
+| `Zoom In` / `Zoom Out` | Zooms the X-axis (time) across all subplots simultaneously. |
+| `Reset Zoom` | Restores the full capture span (`0` to `CAPTURE_SPAN_MS`). |
+| Mouse wheel | Scroll up to zoom in (`0.7×`), scroll down to zoom out (`1.4×`), centered on the cursor. |
+| Click & hold drag | Pans all subplots horizontally along the time axis (`fleur`/`hand2` cursor while held). |
+| Cached data preview | On startup (before clicking Start), displays the latest saved frame from `work results\lockin_only\`. |
+
+---
+
+## 6. Understanding the Output Files & CSV Schemas
+
+All active runs save into `work results\lockin_only\` (you can override the parent directory with `--output-root`, and the code always normalizes into a `lockin_only` subfolder).
+
+### `input.csv`, `1f.csv`, `2f.csv`, and `raw_unaveraged_data/*_100_frames.csv`
+| Column | Description |
+|---|---|
+| `frame_id` | Sequential cycle counter. |
+| `captured_at` | Local ISO-8601 timestamp with microsecond precision. |
+| `harmonic` | Signal tag: `input`, `1f`, or `2f`. |
+| `lo_frequency_hz` | Local oscillator frequency during capture (`8000.0` for `1f`/`input`, `16000.0` for `2f`). |
+| `acquisition_seconds` | Wall-clock duration of `lockin.get_data(wait_reacquire=True)`. |
+| `sample_index` | Sample index (`0` to `1023`). |
+| `time_s` | Sample time relative to trigger start (seconds). |
+| `voltage_v` | Measured voltage (Volts). GUI multiplies by `1000` for `mV` display. |
+
+### `1f_averaged.csv` and `2f_averaged.csv`
+| Column | Description |
+|---|---|
+| `time_s` | Sample time axis (seconds) matching the averaged trace. |
+| `average_voltage_v` | Rolling mean voltage across the window (Volts). |
+| `frames_averaged` | Number of frames included in this mean (first row only). |
+| `average_window_frames` | Configured window cap `1–100` (first row only). |
+| `last_frame_id` | Latest cycle ID included in the average (first row only). |
+| `baseline_frame_id` | Baseline frame ID (`0` in consolidated GUIs; first row only). |
+
+### `task_timing.csv`
+Records every timed operation (`connect_lockin`, `configure_*`, `trigger_calibration_acquisition`, `change_local_oscillator`, `discard_lo_settling_frame`, `raw_frame_acquisition`, `save_averaged_frame`, `save_unaveraged_window_csv`, `save_input_frame`, `release_lockin_ownership`, `task_total`) with `task_id`, `elapsed_seconds`, `stage`, `duration_seconds`, `harmonic`, `frame_id`, `status`, and `details`.
+
+### `timing_summary.csv` & `timing_summary.json`
+Task-level summary written at the end of every run (completed or failed) with `task_id`, `status`, `completed_cycles`, `kept_timestamp_folders`, `avg_input_acq_s`, `avg_1f_acq_s`, `avg_2f_acq_s`, `latest_harmonic`, `latest_frame_acq_s`, `total_elapsed_s`, and `details`.
+
+---
+
+## 7. Changing Acquisition Parameters
+
+Configuration constants live at the top of both [final_gui_and_acquisition_avg.py](final_gui_and_acquisition_avg.py) and [unavg.py](unavg.py):
+
+| Constant | Default | Meaning |
+|---|---|---|
+| `SINE_FREQUENCY_HZ` | `8_000.0` | Fundamental `1f` LO frequency (`2f` is automatically `2 × SINE_FREQUENCY_HZ`). |
+| `LOCKIN_FILTER_HZ` | `800.0` | Demodulator low-pass filter corner frequency (Hz). |
+| `LOCKIN_FILTER_SLOPE` | `"18dB"` | Low-pass filter roll-off slope (`dB/oct`). |
+| `POLAR_RANGE` | `"10Vpp"` | Polar output range. |
+| `LOCKIN_MAIN_GAIN_DB` | `3.0` | Main output (`R`) gain in dB. |
+| `INPUT_ATTENUATION` | `"14dB"` | Input 1 attenuation (`0dB` / `14dB` / etc.). |
+| `CAPTURE_SPAN_S` | `0.01` (`avg`) / `0.1` (`unavg`) | Capture window duration in seconds (fixed `1,024` samples). |
+| `MAX_SAVED_TIMESTAMP_FOLDERS` | `100` | Maximum timestamp folders retained before pruning oldest. |
+| `DEFAULT_WINDOW_WRITE_EVERY` | `10` | Flush interval (cycles) for `raw_unaveraged_data/*.csv` (`avg` script only). |
+
+> **Tip:** If you change `CAPTURE_SPAN_S` in `final_gui_and_acquisition_avg.py`, existing `raw_unaveraged_data/*.csv` frames with a different span are automatically skipped during hydration so averages are never corrupted or clamped across mismatched timebases.
+
+---
+
+## 8. Troubleshooting
+
+| Symptom / Error | Cause | Fix |
+|---|---|---|
+| `MissingApiServer: Can't connect to the API server` | Moku dropped connection or lacks API server firmware. | Verify USB/network cable, wait for Moku reboot if any, or run: `mokucli feature upload <MOKU_IP> api-server`. |
+| `NetworkError: Connection has been taken by Moku GUI user...` | Another client (e.g., Liquid Instruments desktop app) took ownership. | Close the Moku desktop app and restart capture. |
+| `Input 1 peak ... V is outside the trigger range (-5 to 5 V)` | External generator amplitude or DC offset is too high. | Reduce generator Vpp/offset or check `INPUT_ATTENUATION` and cabling. |
+| `Lock-In returned an empty or invalid monitor frame` | Invalid sample count, NaNs, or non-increasing timestamps. | Re-check Moku connection and restart capture. |
+| `ModuleNotFoundError: No module named 'tkinter'` | Python installed without Tcl/Tk support. | Re-run Python installer → Modify → check **tcl/tk and IDLE**. |
+| `mokucli` not found | `mokucli` is not on `PATH`. | Install Moku CLI or set `$env:MOKU_CLI_PATH` to the executable path. |
+| Plot looks empty before clicking Start | No cached folders exist in `work results\lockin_only\`. | Normal on a fresh install; click **Start Capture** to acquire live frames. |
+| Slow throughput every 10 cycles (`avg` mode) | Flushing `1f_100_frames.csv` and `2f_100_frames.csv` (~460 ms each). | Pass `--window-write-every 50`, lower `--average-frames`, or run `unavg.py`. |
+
+---
+
+## 9. Running Automated Tests
+
+All tests run offline using mocked `LockInAmp` objects:
+
+```powershell
+.\.venv-moku\Scripts\Activate.ps1
+python -m pytest -v
+```
+
+Coverage:
+- `tests/test_active_guis.py` — Tests `final_gui_and_acquisition_avg.py` and `unavg.py` (root normalization, timebase-mismatch guard, hydration skip, timing tracker reset, cycle limits, `input.csv` consistency, ownership release, and JSON/CSV summary output).
+- `tests/test_lockin_harmonics_gui.py` — Tests legacy GUI rolling average, CSV migrations, and event loop.
+- `tests/test_lockin_only_capture.py` — Tests legacy console capture module.

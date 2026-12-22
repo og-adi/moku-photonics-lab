@@ -1,0 +1,11 @@
+[project]
+name = "moku-lockin-acquisition"
+version = "1.0.0"
+description = "Liquid Instruments Moku:Go Lock-In 1f/2f harmonic acquisition GUI and timing suite"
+requires-python = ">=3.11"
+readme = "README.md"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"

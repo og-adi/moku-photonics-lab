@@ -1,0 +1,8 @@
+# Core runtime dependencies for Moku:Go Signal Acquisition & Lock-In GUI
+# Tested on Windows with Python 3.12.10 (.venv-moku)
+# Note: Tkinter (GUI) is included with the standard Python installer on Windows.
+# For hardware access, also ensure `mokucli` is installed and on PATH (or set MOKU_CLI_PATH).
+
+moku>=4.4.0.0        # verified: 4.4.0.0
+numpy>=1.26,<3.0     # verified: 2.5.5
+matplotlib>=3.8      # verified: 3.11.2
