@@ -1,6 +1,6 @@
-# <img src="assets/photodetector_icon.png" width="34" align="absmiddle" alt="Photodetector Icon"/> Photonics Lab · Photodetector
+# <img src="assets/photodetector_icon.png" width="34" align="absmiddle" alt="Photodetector Icon"/> Moku:Go Photonics Lab, IITGN
 
-Real-time **Moku:Go Lock-In Amplifier (`1f` / `2f`)** acquisition and visualization suite for photodetector spectroscopy. It reads an **external waveform generator on Input 1**, demodulates **Polar `R`** at **1f (`8 kHz`)** and **2f (`16 kHz`)** in either **peak-triggered `single` mode** or **fast 2-slot Multi-Instrument `dual` mode**, aligns traces via raw trough rolling + FFT circular cross-correlation, filters noise with **Adaptive EMA**, animates traces smoothly at **~13 ms/frame** via Matplotlib blitting, and logs timestamped CSV datasets with per-stage timing telemetry.
+Real-time **Moku:Go Lock-In Amplifier (`1f` / `2f`)** photodetector acquisition and visualization suite for **Moku:Go Photonics Lab, IITGN**. It reads an **external waveform generator on Input 1**, demodulates **Polar `R`** at **1f (`8 kHz`)** and **2f (`16 kHz`)** in either **peak-triggered `single` mode** or **fast 2-slot Multi-Instrument `dual` mode**, aligns traces via raw trough rolling + FFT circular cross-correlation, filters noise with **Adaptive EMA**, animates traces smoothly at **~13 ms/frame** via Matplotlib blitting, and logs timestamped CSV datasets with per-stage timing telemetry.
 
 > **New to this project?** Start with [Quick Start](#quick-start-windows) below, then follow the complete step-by-step [USER_GUIDE.md](USER_GUIDE.md).
 
@@ -92,65 +92,9 @@ Compares `AdaptiveEMATraceAverage` (`α=0.25` steady, `α=0.85` on `z > 4σ` jum
 
 ---
 
-## System & Acquisition Flowcharts
+## System Flowchart
 
-### End-to-End Pipeline Flowchart
-
-![Photonics Lab Acquisition Flowchart](assets/acquisition_flowchart.png)
-
-### Interactive Architecture Diagram (Mermaid)
-
-```mermaid
-flowchart LR
-    EXT["External Waveform Generator"] -->|"BNC Cable"| IN1["Moku:Go Input 1"]
-    IN1 --> SGL["Single: LockInAmp\n(Ping-Pong 8↔16 kHz)"]
-    IN1 --> DUAL["Dual: 2-Slot MIM\n(Slot1=1f, Slot2=2f)"]
-    SGL -->|"Ch1: Input1 · Ch2: Polar R"| DATA["get_data · 1024 pts"]
-    DUAL -->|"ProbeA: MainOutput (seq HTTP)"| DATA
-    DATA -->|"LAN or USB"| PC["Python Worker + Adaptive EMA\n+ FFT XCorr Align"]
-    PC -->|"Blit Animation (~13 ms/f)"| GUI["Photonics Lab · Photodetector GUI"]
-    PC -->|"Async Queue"| DISK["work results/lockin_only"]
-```
-
-### Interactive Pipeline Flow (Mermaid)
-
-```mermaid
-flowchart TD
-    subgraph SETUP["1. Setup & Warm Session"]
-        direction LR
-        A["Start Capture"] --> B["Reset Tracker & Sync Raw CSV"]
-        B --> C{"Warm Session\n(IP + Mode Match)?"}
-        C -->|"No"| D["Cold Connect (no_check_version)\n2-Frame Cal & Configure"]
-        C -->|"Yes"| E["Reuse Live Session (<0.5 s)"]
-        D --> F["single: Input1 Peak Trigger\ndual: Auto Trigger"]
-        E --> F
-    end
-
-    subgraph LOOP["2. Acquisition, Alignment & Adaptive EMA"]
-        direction TB
-        subgraph ACQ["Per-Cycle Processing"]
-            direction LR
-            G["Acquire 1f + 2f"] --> H["Validate 1024 pts"]
-            H --> I["Raw Trough Roll &\nFFT XCorr Lock"]
-            I --> J["Adaptive EMA\n(α=0.25 / 0.85)"]
-        end
-        J --> K["Eased Blit GUI\n(0.28s cubic, 13 ms/f)"]
-        J --> L["Async Disk Writer\n(1f/2f_avg + input.csv)"]
-    end
-
-    F --> G
-    L -->|"Next Cycle"| G
-
-    subgraph END["3. Stop, Storage & Telemetry"]
-        direction LR
-        M["Flush Raw Window &\nPrune (Latest 100)"] --> N["Write timing_summary\n(.csv + .json)"]
-        N --> O{"Stop or Error?"}
-        O -->|"Stop"| P["Keep Session Warm\n(Disconnect Releases)"]
-        O -->|"Error / Close"| Q["relinquish_ownership()"]
-    end
-
-    L -->|"Stop / Limit"| M
-```
+![Moku:Go Photonics Lab, IITGN — Acquisition & Rendering Flowchart](assets/acquisition_flowchart.png)
 
 ---
 
