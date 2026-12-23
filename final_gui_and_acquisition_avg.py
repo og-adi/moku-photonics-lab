@@ -1,20 +1,23 @@
-"""GUI-first Lock-In capture enforcing the universal lockin_only multi-CSV format."""
+"""Optimized GUI Lock-In capture with shared circular-roll trough alignment,
+zero-based frame math, near-peak trigger (single mode), Adaptive EMA, and lockin_only CSV output."""
 
 import argparse
 import csv
 import json
 import os
+import queue
 import shutil
+import sys
 import threading
 import time
+import traceback
 from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 import numpy as np
-from moku.instruments import LockInAmp
-
+from moku.instruments import LockInAmp, MultiInstrument
 
 SINE_FREQUENCY_HZ = 8_000.0
 LOCKIN_FILTER_HZ = 800.0
@@ -25,72 +28,89 @@ LOCKIN_MAIN_GAIN_DB = 3.0
 INPUT_ATTENUATION = "14dB"
 INPUT_COUPLING = "DC"
 INPUT_IMPEDANCE = "1MOhm"
-CAPTURE_SPAN_S = 0.01
-CAPTURE_SPAN_MS = CAPTURE_SPAN_S * 1000.0 
+
+# Hardware capture span (100 ms = 2 cycles of a 20 Hz ramp). Display offset is strictly visual.
+CAPTURE_SPAN_S = 0.1
+CAPTURE_SPAN_MS = CAPTURE_SPAN_S * 1000.0
+DEFAULT_DISPLAY_OFFSET_MS = 0.0
+
 SAMPLE_COUNT = 1024
 MAX_AVERAGE_FRAMES = 100
 MAX_WINDOW_FRAMES = 100
 MAX_SAVED_TIMESTAMP_FOLDERS = 100
 DEFAULT_WINDOW_WRITE_EVERY = 10
-UI_TICK_MS = 33
+CAPTURE_MODES = ("single", "dual")
+DEFAULT_CAPTURE_MODE = "single"
+DEFAULT_ISOLATE_FEATURES = True
+FEATURE_WINDOW_MS = 36.0
+
+# GUI refresh / smooth transition animation
+UI_TICK_MS = 16
+SMOOTH_TRANSITION_DURATION_S = 0.28
 SMOOTH_TRANSITION_ALPHA = 0.32
 PAN_DRAW_INTERVAL_S = 0.016
+
+# Adaptive EMA constants
+EMA_ALPHA = 0.25
+EMA_FAST_ALPHA = 0.85
+EMA_JUMP_SIGMA = 4.0
+EMA_MIN_FRAMES_FOR_JUMP = 5
+EMA_ADC_BITS = 12
+EMA_ADC_RANGE_V = 10.0
+EMA_MIN_VAR_V2 = float(((EMA_ADC_RANGE_V / (2**EMA_ADC_BITS)) / np.sqrt(12.0)) ** 2)
+
+# Near-peak trigger calibration (2 frames @ 100 ms = 4 full 20 Hz ramp periods)
+TRIGGER_CALIBRATION_FRAMES = 2
+TRIGGER_CLAMP_V = 4.8
+TRIGGER_HYSTERESIS_V = 0.01
+TRIGGER_PEAK_MARGIN_V = 0.02
+GET_DATA_TIMEOUT_S = 60.0
+
+APP_TITLE = "Photonics Lab · Photodetector"
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+ICON_ICO_PATH = ASSETS_DIR / "photodetector_icon.ico"
+ICON_PNG_PATH = ASSETS_DIR / "photodetector_icon.png"
+
 HARMONICS = (
     ("1f", SINE_FREQUENCY_HZ),
     ("2f", 2.0 * SINE_FREQUENCY_HZ),
 )
 FRAME_FIELDS = [
-    "frame_id",
-    "captured_at",
-    "harmonic",
-    "lo_frequency_hz",
-    "acquisition_seconds",
-    "sample_index",
-    "time_s",
-    "voltage_v",
+    "frame_id", "captured_at", "harmonic", "lo_frequency_hz",
+    "acquisition_seconds", "sample_index", "time_s", "voltage_v",
 ]
 MINIMAL_AVERAGE_FIELDS = [
-    "time_s",
-    "average_voltage_v",
-    "frames_averaged",
-    "average_window_frames",
-    "last_frame_id",
-    "baseline_frame_id",
+    "time_s", "average_voltage_v", "frames_averaged",
+    "average_window_frames", "last_frame_id", "baseline_frame_id",
 ]
 TIMING_FIELDS = [
-    "task_id",
-    "task_started_at",
-    "event_time",
-    "elapsed_seconds",
-    "stage",
-    "duration_seconds",
-    "harmonic",
-    "frame_id",
-    "status",
-    "details",
+    "task_id", "task_started_at", "event_time", "elapsed_seconds",
+    "stage", "duration_seconds", "harmonic", "frame_id", "status", "details",
 ]
 SUMMARY_FIELDS = [
-    "task_id",
-    "status",
-    "completed_cycles",
-    "kept_timestamp_folders",
-    "avg_input_acq_s",
-    "avg_1f_acq_s",
-    "avg_2f_acq_s",
-    "latest_harmonic",
-    "latest_frame_acq_s",
-    "total_elapsed_s",
-    "details",
+    "task_id", "status", "completed_cycles", "kept_timestamp_folders",
+    "avg_input_acq_s", "avg_1f_acq_s", "avg_2f_acq_s",
+    "latest_harmonic", "latest_frame_acq_s", "total_elapsed_s", "details",
 ]
 T = TypeVar("T")
 
 
+def _log_err(prefix: str, exc: BaseException) -> None:
+    print(f"[{prefix}] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+    traceback.print_exc(file=sys.stderr)
+
+
 def universal_lockin_only_root(output_root: Path) -> Path:
-    """Ensure the universal lockin_only folder is always the capture root."""
     resolved = Path(output_root)
-    if resolved.name == "lockin_only":
-        return resolved
-    return resolved / "lockin_only"
+    return resolved if resolved.name == "lockin_only" else resolved / "lockin_only"
+
+
+def _display_root_label(output_root: Path) -> str:
+    try:
+        rel = output_root.resolve().relative_to(Path(__file__).resolve().parent)
+        return str(rel).replace("\\", "/")
+    except ValueError:
+        return output_root.name or "lockin_only"
 
 
 def _format_avg_timing_label(snap: Dict[str, Any]) -> str:
@@ -100,17 +120,13 @@ def _format_avg_timing_label(snap: Dict[str, Any]) -> str:
 
     latest_h = snap.get("latest_harmonic") or "--"
     return (
-        f"Avg Acq — IN: {_ms('avg_input_s')}  |  "
-        f"1f: {_ms('avg_1f_s')}  |  "
-        f"2f: {_ms('avg_2f_s')}  |  "
-        f"Latest ({latest_h}): {_ms('latest_frame_s')}"
+        f"Avg Acq — IN: {_ms('avg_input_s')}  |  1f: {_ms('avg_1f_s')}  |  "
+        f"2f: {_ms('avg_2f_s')}  |  Latest ({latest_h}): {_ms('latest_frame_s')}"
     )
 
 
 def _format_freq_label(freq_hz: float) -> str:
-    if freq_hz >= 1_000.0:
-        return f"{freq_hz / 1_000.0:.2f} kHz"
-    return f"{freq_hz:.1f} Hz"
+    return f"{freq_hz / 1_000.0:.2f} kHz" if freq_hz >= 1_000.0 else f"{freq_hz:.1f} Hz"
 
 
 def _compute_peak_stats_mv(
@@ -118,135 +134,278 @@ def _compute_peak_stats_mv(
 ) -> Tuple[Optional[float], Optional[float]]:
     if y_mv is None or len(y_mv) == 0 or len(t_ms) != len(y_mv):
         return None, None
-    abs_idx = int(np.argmax(np.abs(y_mv)))
-    return float(y_mv[abs_idx]), float(t_ms[abs_idx])
+    idx = int(np.argmax(np.abs(y_mv)))
+    return float(y_mv[idx]), float(t_ms[idx])
+
+
+
+
+def _estimate_frame_lag_samples(
+    reference: np.ndarray,
+    current: np.ndarray,
+    max_lag: Optional[int] = 128,
+    min_score: float = 0.80,
+) -> int:
+    """Estimate circular sample shift to align current frame to reference phase via FFT cross-correlation."""
+    ref = np.asarray(reference, dtype=float)
+    cur = np.asarray(current, dtype=float)
+    n = min(len(ref), len(cur))
+    if n < 32:
+        return 0
+    ref_z = ref[:n] - float(np.mean(ref[:n]))
+    cur_z = cur[:n] - float(np.mean(cur[:n]))
+    ref_norm = float(np.linalg.norm(ref_z))
+    cur_norm = float(np.linalg.norm(cur_z))
+    if ref_norm < 1e-12 or cur_norm < 1e-12:
+        return 0
+
+    cc = np.fft.irfft(np.fft.rfft(ref_z) * np.conj(np.fft.rfft(cur_z)), n=n)
+    scores = cc / (ref_norm * cur_norm)
+    if max_lag is not None:
+        limit = min(int(max_lag), n // 2)
+        allowed = np.zeros(n, dtype=bool)
+        allowed[: limit + 1] = True
+        if limit > 0:
+            allowed[n - limit :] = True
+        scores = np.where(allowed, scores, -np.inf)
+
+    best_idx = int(np.argmax(scores))
+    best_score = float(scores[best_idx])
+    if best_score < min_score:
+        return 0
+    return best_idx if best_idx <= n // 2 else best_idx - n
+
+
+def _align_trace_to_reference(
+    reference: Optional[np.ndarray],
+    current: np.ndarray,
+    max_lag: Optional[int] = None,
+    min_score: float = 0.75,
+) -> Tuple[np.ndarray, int]:
+    """Circularly shift a single trace to match a reference trace phase."""
+    cur = np.asarray(current, dtype=float)
+    if reference is None or len(reference) != len(cur):
+        return cur, 0
+    lag = _estimate_frame_lag_samples(reference, cur, max_lag=max_lag, min_score=min_score)
+    return (np.roll(cur, lag) if lag != 0 else cur), lag
+
+
+def _lock_frame_pair_to_reference(
+    ref_input: Optional[np.ndarray],
+    in_v: np.ndarray,
+    v_1f: np.ndarray,
+    v_2f: np.ndarray,
+    trough_idx: int,
+    max_lag: int = 128,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Rotate by trough_idx and apply gated lag lock so raw and EMA stay phase-locked."""
+    shift = -int(trough_idx) % max(1, len(in_v))
+    in_rot = np.roll(in_v, shift)
+    f1_rot = np.roll(v_1f, shift)
+    f2_rot = np.roll(v_2f, shift)
+
+    lag = 0
+    if ref_input is not None and len(ref_input) == len(in_rot):
+        lag = _estimate_frame_lag_samples(ref_input, in_rot, max_lag=max_lag)
+        if lag != 0:
+            in_rot = np.roll(in_rot, lag)
+            f1_rot = np.roll(f1_rot, lag)
+            f2_rot = np.roll(f2_rot, lag)
+    return in_rot, f1_rot, f2_rot, lag
+
+def _find_ramp_trough_index(input_v: np.ndarray) -> int:
+    """Locate the exact ramp trough immediately following the sharpest flyback drop."""
+    n = len(input_v)
+    if n < 8:
+        return 0
+    arr = np.asarray(input_v, dtype=float)
+    win = max(5, min(25, (n // 40) | 1))
+    s_in = np.convolve(
+        np.pad(arr, win // 2, mode="edge"),
+        np.ones(win, dtype=float) / win,
+        mode="valid",
+    )
+    drop_idx = int(np.argmin(np.diff(s_in)))
+    # Boxcar smoothing smears a sharp flyback edge across +/- win//2 samples;
+    # refine the exact trough index on the raw signal around drop_idx.
+    lo = max(0, drop_idx - win)
+    hi = min(n, drop_idx + win + 1)
+    if hi > lo:
+        return lo + int(np.argmin(arr[lo:hi]))
+    return int(np.argmin(arr))
+
+
+
+
+def _extract_feature_window(
+    time_s: np.ndarray,
+    values: np.ndarray,
+    mode: str = "1f_sine",
+    window_ms: float = FEATURE_WINDOW_MS,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Isolate the primary 1f sine/dispersive feature or 2f Gaussian lobe onto [0, span]."""
+    t = np.asarray(time_s, dtype=float)
+    y = np.asarray(values, dtype=float)
+    n = len(y)
+    if n < 16 or len(t) != n:
+        return t, y
+
+    dt_s = float(np.median(np.diff(t)))
+    if dt_s <= 0:
+        return t, y
+
+    win = max(5, min(25, (n // 40) | 1))
+    kernel = np.ones(win, dtype=float) / win
+    smooth = np.convolve(np.pad(y, win // 2, mode="edge"), kernel, mode="valid")
+    baseline = float(np.median(smooth))
+
+    if mode == "2f_gaussian":
+        # Ignore sharp flyback spikes (~1-3 samples wide) by comparing against a slightly wider boxcar
+        wide = max(11, min(41, (n // 20) | 1))
+        wide_smooth = np.convolve(np.pad(y, wide // 2, mode="edge"), np.ones(wide, dtype=float) / wide, mode="valid")
+        score = np.maximum(0.0, wide_smooth - baseline)
+        # Prefer the main Gaussian envelope in the interior rather than edge flyback spikes
+        margin = max(4, n // 20)
+        interior_score = score.copy()
+        interior_score[:margin] = 0.0
+        interior_score[-margin:] = 0.0
+        center_idx = int(np.argmax(interior_score)) if float(np.max(interior_score)) > 0 else int(np.argmax(score))
+    else:
+        # 1f: center on the strongest excursion (peak-to-trough / dispersive sine feature)
+        centered = np.abs(smooth - baseline)
+        margin = max(4, n // 25)
+        centered[:margin] = 0.0
+        centered[-margin:] = 0.0
+        center_idx = int(np.argmax(centered)) if float(np.max(centered)) > 0 else int(np.argmax(np.abs(y - baseline)))
+
+    half_samples = max(16, int(round((0.5 * window_ms * 1e-3) / dt_s)))
+    i0 = max(0, center_idx - half_samples)
+    i1 = min(n, center_idx + half_samples + 1)
+    if i1 - i0 < 16:
+        i0, i1 = 0, n
+
+    y_seg = y[i0:i1]
+    t_seg = np.arange(len(y_seg), dtype=float) * dt_s
+    return t_seg, y_seg
+
+def _roll_frame_to_ramp_start(
+    time_s: np.ndarray,
+    input_v: np.ndarray,
+    v_1f: np.ndarray,
+    v_2f: np.ndarray,
+    trough_idx: Optional[int] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Rotate input, 1f, and 2f together so sample 0 starts at the ramp trough."""
+    if trough_idx is None:
+        trough_idx = _find_ramp_trough_index(input_v)
+    trough_idx = int(trough_idx) % max(1, len(input_v))
+    shift = -trough_idx
+    in_rot = np.roll(input_v, shift)
+    f1_rot = np.roll(v_1f, shift)
+    f2_rot = np.roll(v_2f, shift)
+    dt = float(np.median(np.diff(time_s))) if len(time_s) > 1 else 0.0
+    t_rot = np.arange(len(time_s), dtype=float) * dt
+    return t_rot, in_rot, f1_rot, f2_rot, trough_idx
 
 
 class AcquisitionTimingTracker:
-    """Thread-safe tracker for 1f/2f/input average and latest acquisition timings."""
-
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._sums: Dict[str, float] = {"input": 0.0, "1f": 0.0, "2f": 0.0}
-        self._counts: Dict[str, int] = {"input": 0, "1f": 0, "2f": 0}
-        self._latest_seconds: Dict[str, Optional[float]] = {
-            "input": None,
-            "1f": None,
-            "2f": None,
-        }
-        self._latest_harmonic: str = ""
-        self._latest_cycle: int = 0
-        self._latest_frame_seconds: Optional[float] = None
+        self.reset()
 
     def reset(self) -> None:
         with self._lock:
             self._sums = {"input": 0.0, "1f": 0.0, "2f": 0.0}
             self._counts = {"input": 0, "1f": 0, "2f": 0}
-            self._latest_seconds = {"input": None, "1f": None, "2f": None}
-            self._latest_harmonic = ""
+            self._latest: Dict[str, Optional[float]] = {"input": None, "1f": None, "2f": None}
+            self._latest_h = ""
             self._latest_cycle = 0
-            self._latest_frame_seconds = None
+            self._latest_frame_s: Optional[float] = None
 
-    def record(self, harmonic: str, duration_seconds: float, cycle_id: int = 0) -> None:
+    def record(
+        self, harmonic: str, duration_seconds: float, cycle_id: int = 0, update_latest: bool = True
+    ) -> None:
         with self._lock:
             key = harmonic if harmonic in self._sums else "input"
             self._sums[key] += duration_seconds
             self._counts[key] += 1
-            self._latest_seconds[key] = duration_seconds
-            self._latest_harmonic = harmonic
-            self._latest_cycle = cycle_id
-            self._latest_frame_seconds = duration_seconds
+            self._latest[key] = duration_seconds
+            if update_latest:
+                self._latest_h = harmonic
+                self._latest_cycle = cycle_id
+                self._latest_frame_s = duration_seconds
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
-            avgs = {
-                k: (self._sums[k] / self._counts[k]) if self._counts[k] else None
-                for k in ("input", "1f", "2f")
-            }
             return {
-                "avg_input_s": avgs["input"],
-                "avg_1f_s": avgs["1f"],
-                "avg_2f_s": avgs["2f"],
-                "latest_input_s": self._latest_seconds["input"],
-                "latest_1f_s": self._latest_seconds["1f"],
-                "latest_2f_s": self._latest_seconds["2f"],
-                "latest_harmonic": self._latest_harmonic,
+                "avg_input_s": (self._sums["input"] / self._counts["input"]) if self._counts["input"] else None,
+                "avg_1f_s": (self._sums["1f"] / self._counts["1f"]) if self._counts["1f"] else None,
+                "avg_2f_s": (self._sums["2f"] / self._counts["2f"]) if self._counts["2f"] else None,
+                "latest_input_s": self._latest["input"],
+                "latest_1f_s": self._latest["1f"],
+                "latest_2f_s": self._latest["2f"],
+                "latest_harmonic": self._latest_h,
                 "latest_cycle": self._latest_cycle,
-                "latest_frame_s": self._latest_frame_seconds,
+                "latest_frame_s": self._latest_frame_s,
             }
-
-    def format_top_right_hud(self) -> str:
-        return _format_avg_timing_label(self.snapshot())
 
 
 LATEST_TIMING_TRACKER = AcquisitionTimingTracker()
 
 
 class TimingLog:
+    FLUSH_EVERY = 20
+
     def __init__(self, path: Path, task_id: str) -> None:
         self.path = path
         self.task_id = task_id
         self.started_at = datetime.now().astimezone()
         self._started = time.perf_counter()
+        self._lock = threading.Lock()
+        self._pending = 0
         write_header = not path.exists() or path.stat().st_size == 0
         self._file = path.open("a", newline="", encoding="utf-8")
         self._writer = csv.writer(self._file)
         if write_header:
             self._writer.writerow(TIMING_FIELDS)
         self._file.flush()
-        self.record("timing_log_ready", 0.0, details=str(path))
-
-    @property
-    def elapsed_seconds(self) -> float:
-        return time.perf_counter() - self._started
+        self.record("timing_log_ready", 0.0, details=_display_root_label(path))
 
     def record(
-        self,
-        stage: str,
-        duration_seconds: float,
-        harmonic: str = "",
-        frame_id: int = 0,
-        status: str = "ok",
-        details: str = "",
+        self, stage: str, duration_s: float, harmonic: str = "", frame_id: int = 0,
+        status: str = "ok", details: str = "",
     ) -> None:
-        if self._file.closed:
-            raise RuntimeError("Cannot write to a closed timing log.")
-        self._writer.writerow(
-            [
+        with self._lock:
+            if self._file.closed:
+                return
+            self._writer.writerow([
                 self.task_id,
                 self.started_at.isoformat(timespec="microseconds"),
                 datetime.now().astimezone().isoformat(timespec="microseconds"),
-                f"{self.elapsed_seconds:.9f}",
-                stage,
-                f"{duration_seconds:.9f}",
-                harmonic,
-                frame_id,
-                status,
-                details,
-            ]
-        )
-        self._file.flush()
+                f"{time.perf_counter() - self._started:.9f}",
+                stage, f"{duration_s:.9f}", harmonic, frame_id, status, details,
+            ])
+            self._pending += 1
+            if status != "ok" or self._pending >= self.FLUSH_EVERY:
+                self._file.flush()
+                self._pending = 0
 
     def finish(self, status: str, details: str = "") -> float:
-        total_s = self.elapsed_seconds
+        total_s = time.perf_counter() - self._started
         self.record("task_total", total_s, status=status, details=details)
-        self._file.flush()
-        os.fsync(self._file.fileno())
-        self._file.close()
+        with self._lock:
+            if not self._file.closed:
+                self._file.flush()
+                os.fsync(self._file.fileno())
+                self._file.close()
         return total_s
 
 
 def _write_timing_reports(
-    output_root: Path,
-    task_id: str,
-    status: str,
-    completed_cycles: int,
-    kept_folders: int,
-    total_elapsed_s: float,
-    details: str,
-    tracker: AcquisitionTimingTracker = LATEST_TIMING_TRACKER,
+    output_root: Path, task_id: str, status: str, completed_cycles: int,
+    kept_folders: int, total_elapsed_s: float, details: str,
 ) -> None:
-    snap = tracker.snapshot()
+    snap = LATEST_TIMING_TRACKER.snapshot()
     payload = {
         "task_id": task_id,
         "generated_at": datetime.now().astimezone().isoformat(timespec="microseconds"),
@@ -269,111 +428,118 @@ def _write_timing_reports(
 
     csv_path = output_root / "timing_summary.csv"
     write_header = not csv_path.exists() or csv_path.stat().st_size == 0
-    with csv_path.open("a", newline="", encoding="utf-8") as csv_file:
-        writer = csv.writer(csv_file)
+    with csv_path.open("a", newline="", encoding="utf-8") as cf:
+        w = csv.writer(cf)
         if write_header:
-            writer.writerow(SUMMARY_FIELDS)
-        writer.writerow(
-            [
-                task_id,
-                status,
-                completed_cycles,
-                kept_folders,
-                "" if snap["avg_input_s"] is None else f"{snap['avg_input_s']:.9f}",
-                "" if snap["avg_1f_s"] is None else f"{snap['avg_1f_s']:.9f}",
-                "" if snap["avg_2f_s"] is None else f"{snap['avg_2f_s']:.9f}",
-                snap["latest_harmonic"],
-                "" if snap["latest_frame_s"] is None else f"{snap['latest_frame_s']:.9f}",
-                f"{total_elapsed_s:.9f}",
-                details,
-            ]
-        )
-        csv_file.flush()
+            w.writerow(SUMMARY_FIELDS)
+        w.writerow([
+            task_id, status, completed_cycles, kept_folders,
+            "" if snap["avg_input_s"] is None else f"{snap['avg_input_s']:.9f}",
+            "" if snap["avg_1f_s"] is None else f"{snap['avg_1f_s']:.9f}",
+            "" if snap["avg_2f_s"] is None else f"{snap['avg_2f_s']:.9f}",
+            snap["latest_harmonic"],
+            "" if snap["latest_frame_s"] is None else f"{snap['latest_frame_s']:.9f}",
+            f"{total_elapsed_s:.9f}", details,
+        ])
 
 
-def _timebase_matches(
-    time_s: np.ndarray, expected_span_s: float, rel_tol: float = 0.15
-) -> bool:
-    """Return True if a frame's time span matches the expected capture span."""
+def _timebase_matches(time_s: np.ndarray, expected_span_s: float, rel_tol: float = 0.15) -> bool:
     if len(time_s) < 2 or expected_span_s <= 0:
         return False
     span = float(time_s[-1] - time_s[0])
     return span > 0 and abs(span - expected_span_s) / expected_span_s <= rel_tol
 
 
-class RollingTraceAverage:
-    def __init__(self, window_size: int) -> None:
-        if not 1 <= window_size <= MAX_AVERAGE_FRAMES:
-            raise ValueError(
-                f"Average window must be between 1 and {MAX_AVERAGE_FRAMES}."
-            )
-        self.window_size = window_size
-        self.time_s: Optional[np.ndarray] = None
-        self.frames: Deque[np.ndarray] = deque(maxlen=window_size)
+class AdaptiveEMATraceAverage:
+    def __init__(
+        self,
+        alpha: float = EMA_ALPHA,
+        fast_alpha: float = EMA_FAST_ALPHA,
+        jump_sigma: float = EMA_JUMP_SIGMA,
+        min_var: float = EMA_MIN_VAR_V2,
+        min_frames_for_jump: int = EMA_MIN_FRAMES_FOR_JUMP,
+    ) -> None:
+        alpha_f = float(alpha)
+        fast_alpha_f = float(fast_alpha)
+        jump_sigma_f = float(jump_sigma)
+        min_var_f = float(min_var)
+        min_frames_i = int(min_frames_for_jump)
+        if not 0.0 < alpha_f <= 1.0:
+            raise ValueError(f"alpha must be in (0, 1], got {alpha_f}.")
+        if not alpha_f <= fast_alpha_f <= 1.0:
+            raise ValueError(f"fast_alpha must be in [alpha, 1], got {fast_alpha_f}.")
+        if jump_sigma_f <= 0.0:
+            raise ValueError(f"jump_sigma must be > 0, got {jump_sigma_f}.")
+        if min_var_f <= 0.0:
+            raise ValueError(f"min_var must be > 0, got {min_var_f}.")
+        if min_frames_i < 1:
+            raise ValueError(f"min_frames_for_jump must be >= 1, got {min_frames_i}.")
+
+        self.alpha = alpha_f
+        self.fast_alpha = fast_alpha_f
+        self.jump_sigma = jump_sigma_f
+        self.min_var = min_var_f
+        self.min_frames_for_jump = min_frames_i
+        self.window_size = max(1, int(round((2.0 - self.alpha) / self.alpha)))
+        self.reset()
 
     def reset(self) -> None:
-        self.time_s = None
-        self.frames.clear()
+        self.time_s: Optional[np.ndarray] = None
+        self.ema: Optional[np.ndarray] = None
+        self.ema_var: Optional[np.ndarray] = None
+        self.frame_count = 0
+        self.last_triggered = False
+        self.last_alpha = self.alpha
+        self.last_max_z = 0.0
 
     @property
     def mean(self) -> Optional[np.ndarray]:
-        if not self.frames:
-            return None
-        return np.mean(np.stack(tuple(self.frames)), axis=0)
-
-    @property
-    def frame_count(self) -> int:
-        return len(self.frames)
+        return self.ema
 
     def add(self, time_s: np.ndarray, values: np.ndarray) -> None:
-        if self.time_s is None:
-            self.time_s = time_s.copy()
-            aligned_values = values
-        else:
-            ref_span = float(self.time_s[-1] - self.time_s[0])
-            if not _timebase_matches(time_s, ref_span) or (
-                abs(float(time_s[0] - self.time_s[0])) > 0.15 * ref_span
-            ):
-                # Timebase changed (e.g., CAPTURE_SPAN_S updated); reset rather than clamping.
-                self.time_s = time_s.copy()
-                self.frames.clear()
-                aligned_values = values
-            else:
-                aligned_values = np.interp(self.time_s, time_s, values)
-        self.frames.append(aligned_values.copy())
+        t_arr = np.asarray(time_s, dtype=float)
+        v_arr = np.asarray(values, dtype=float)
+        if len(t_arr) < 2 or len(v_arr) != len(t_arr):
+            return
+        if self.time_s is None or self.ema is None or self.ema_var is None:
+            self.time_s, self.ema = t_arr.copy(), v_arr.copy()
+            self.ema_var = np.full_like(v_arr, self.min_var, dtype=float)
+            self.frame_count = 1
+            self.last_triggered, self.last_alpha, self.last_max_z = False, self.alpha, 0.0
+            return
+        ref_span = float(self.time_s[-1] - self.time_s[0])
+        if not _timebase_matches(t_arr, ref_span) or abs(float(t_arr[0] - self.time_s[0])) > 0.15 * max(ref_span, 1e-6):
+            self.time_s, self.ema = t_arr.copy(), v_arr.copy()
+            self.ema_var = np.full_like(v_arr, self.min_var, dtype=float)
+            self.frame_count = 1
+            self.last_triggered, self.last_alpha, self.last_max_z = False, self.alpha, 0.0
+            return
+
+        aligned = np.interp(self.time_s, t_arr, v_arr)
+        diff = aligned - self.ema
+        std = np.sqrt(np.maximum(self.ema_var, self.min_var))
+        max_z = float(np.max(np.abs(diff) / std))
+        triggered = max_z > self.jump_sigma and self.frame_count >= self.min_frames_for_jump
+        a = self.fast_alpha if triggered else self.alpha
+        self.ema = self.ema + a * diff
+        self.ema_var = np.maximum((1.0 - a) * (self.ema_var + a * diff * diff), self.min_var)
+        self.last_triggered, self.last_alpha, self.last_max_z = triggered, a, max_z
+        self.frame_count += 1
 
 
 class RollingUnaveragedWindow:
-    """Stores up to MAX_WINDOW_FRAMES (100) unaveraged frames from the current frame."""
-
     def __init__(self, max_frames: int = MAX_WINDOW_FRAMES) -> None:
-        if not 1 <= max_frames <= MAX_WINDOW_FRAMES:
-            raise ValueError(f"Window size must be between 1 and {MAX_WINDOW_FRAMES}.")
-        self.max_frames = max_frames
-        self.entries: Deque[
-            Tuple[int, str, str, float, float, np.ndarray, np.ndarray]
-        ] = deque(maxlen=max_frames)
+        self.max_frames = min(max(1, max_frames), MAX_WINDOW_FRAMES)
+        self.entries: Deque[Tuple[int, str, str, float, float, np.ndarray, np.ndarray]] = deque(
+            maxlen=self.max_frames
+        )
 
     def add(
-        self,
-        frame_id: int,
-        captured_at: str,
-        harmonic: str,
-        frequency_hz: float,
-        acquisition_seconds: float,
-        time_s: np.ndarray,
-        values: np.ndarray,
+        self, frame_id: int, captured_at: str, harmonic: str, frequency_hz: float,
+        acq_s: float, time_s: np.ndarray, values: np.ndarray,
     ) -> None:
         self.entries.append(
-            (
-                frame_id,
-                captured_at,
-                harmonic,
-                frequency_hz,
-                acquisition_seconds,
-                time_s.copy(),
-                values.copy(),
-            )
+            (frame_id, captured_at, harmonic, frequency_hz, acq_s, time_s.copy(), values.copy())
         )
 
     @property
@@ -382,64 +548,58 @@ class RollingUnaveragedWindow:
 
 
 def create_timestamp_folder(output_root: Path, captured_dt: datetime) -> Path:
-    base_name = captured_dt.strftime("%Y-%m-%d_%H-%M-%S_%f")
-    folder = output_root / base_name
-    counter = 1
+    base = captured_dt.strftime("%Y-%m-%d_%H-%M-%S_%f")
+    folder = output_root / base
+    i = 1
     while folder.exists():
-        folder = output_root / f"{base_name}_{counter}"
-        counter += 1
+        folder = output_root / f"{base}_{i}"
+        i += 1
     folder.mkdir(parents=True, exist_ok=False)
     return folder
+
+
+def _prune_folders(history: Deque[Path], max_folders: int = MAX_SAVED_TIMESTAMP_FOLDERS) -> None:
+    while len(history) > max_folders:
+        oldest = history.popleft()
+        if oldest.exists():
+            shutil.rmtree(oldest, ignore_errors=True)
 
 
 def _load_existing_timestamp_folders(output_root: Path) -> Deque[Path]:
     if not output_root.exists():
         return deque()
-    folders: List[Path] = []
-    for entry in output_root.iterdir():
-        if not entry.is_dir():
-            continue
-        if entry.name == "raw_unaveraged_data":
-            continue
-        if (entry / "1f_averaged.csv").exists() or (entry / "2f_averaged.csv").exists():
-            folders.append(entry)
+    folders = [
+        p for p in output_root.iterdir()
+        if p.is_dir() and p.name != "raw_unaveraged_data"
+        and ((p / "1f_averaged.csv").exists() or (p / "2f_averaged.csv").exists())
+    ]
     folders.sort(key=lambda p: p.name)
-    history: Deque[Path] = deque(folders)
-    _prune_old_timestamp_folders(history, MAX_SAVED_TIMESTAMP_FOLDERS)
-    return history
-
-
-def _prune_old_timestamp_folders(
-    folder_history: Deque[Path],
-    max_folders: int = MAX_SAVED_TIMESTAMP_FOLDERS,
-) -> None:
-    while len(folder_history) > max_folders:
-        oldest_folder = folder_history.popleft()
-        if oldest_folder.exists():
-            shutil.rmtree(oldest_folder, ignore_errors=True)
+    hist: Deque[Path] = deque(folders)
+    _prune_folders(hist)
+    return hist
 
 
 def _sync_from_existing_raw_window(
     csv_path: Path,
-    average: RollingTraceAverage,
+    average: AdaptiveEMATraceAverage,
     window: RollingUnaveragedWindow,
 ) -> int:
-    """Hydrate rolling average and unaveraged window from prior CSV frames on disk."""
+    """Hydrate rolling EMA average and unaveraged window from prior CSV frames on disk."""
     if not csv_path.exists() or csv_path.stat().st_size == 0:
         return 0
 
-    grouped: Dict[int, List[Tuple[str, str, float, float, float, float]]] = {}
+    grouped: Dict[int, List[Tuple[int, str, str, float, float, float, float]]] = {}
     order: List[int] = []
 
     with csv_path.open("r", newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
+        for row in csv.DictReader(f):
             try:
                 fid = int(row["frame_id"])
                 captured_at = row.get("captured_at", "")
                 harmonic = row.get("harmonic", "")
                 freq = float(row.get("lo_frequency_hz", "0") or 0.0)
                 acq_s = float(row.get("acquisition_seconds", "0") or 0.0)
+                sample_idx = int(row.get("sample_index", 0) or 0)
                 t_val = float(row["time_s"])
                 v_val = float(row["voltage_v"])
             except (KeyError, TypeError, ValueError):
@@ -447,406 +607,443 @@ def _sync_from_existing_raw_window(
             if fid not in grouped:
                 grouped[fid] = []
                 order.append(fid)
-            grouped[fid].append((captured_at, harmonic, freq, acq_s, t_val, v_val))
+            grouped[fid].append((sample_idx, captured_at, harmonic, freq, acq_s, t_val, v_val))
 
     if not order:
         return 0
 
+    order.sort()
     keep_ids = order[-window.max_frames :]
-    compatible_ids: List[int] = []
+    compatible: List[Tuple[np.ndarray, np.ndarray]] = []
     for fid in keep_ids:
-        samples = grouped[fid]
-        t_arr = np.array([s[4] for s in samples], dtype=float)
+        samples = sorted(grouped[fid], key=lambda s: s[0])
+        t_arr = np.asarray([s[5] for s in samples], dtype=float)
         if not _timebase_matches(t_arr, CAPTURE_SPAN_S):
             continue
-        captured_at, harmonic, freq, acq_s, _, _ = samples[0]
-        v_arr = np.array([s[5] for s in samples], dtype=float)
+        _, captured_at, harmonic, freq, acq_s, _, _ = samples[0]
+        v_arr = np.asarray([s[6] for s in samples], dtype=float)
         window.add(fid, captured_at, harmonic, freq, acq_s, t_arr, v_arr)
-        compatible_ids.append(fid)
+        compatible.append((t_arr, v_arr))
 
-    for fid in compatible_ids[-average.window_size :]:
-        samples = grouped[fid]
-        t_arr = np.array([s[4] for s in samples], dtype=float)
-        v_arr = np.array([s[5] for s in samples], dtype=float)
+    for t_arr, v_arr in compatible[-average.window_size :]:
         average.add(t_arr, v_arr)
 
     return max(order)
 
 
+def _read_latest_raw_frame(
+    path: Path, tail_bytes: int = 512_000
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Read only the latest frame from the tail of a raw CSV, sorted by sample_index."""
+    if not path.exists() or path.stat().st_size == 0:
+        return None, None
+    size = path.stat().st_size
+    with path.open("rb") as fb:
+        header_line = fb.readline().decode("utf-8", errors="ignore").strip()
+        if not header_line:
+            return None, None
+        header_end = fb.tell()
+        start_pos = max(header_end, size - tail_bytes)
+        fb.seek(start_pos)
+        if start_pos > header_end:
+            fb.readline()  # discard partial first line
+        chunk = fb.read().decode("utf-8", errors="ignore")
+    if not chunk.strip():
+        return None, None
+
+    reader = csv.DictReader([header_line, *chunk.splitlines()])
+    last_fid: Optional[int] = None
+    grouped: Dict[int, List[Tuple[int, float, float]]] = {}
+    for row in reader:
+        try:
+            fid = int(row["frame_id"])
+            sample_idx = int(row.get("sample_index", len(grouped.get(fid, []))))
+            t_val = float(row["time_s"])
+            v_val = float(row["voltage_v"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if last_fid is None or fid >= last_fid:
+            last_fid = fid
+        grouped.setdefault(fid, []).append((sample_idx, t_val, v_val))
+
+    if last_fid is None or last_fid not in grouped:
+        return None, None
+    samples = sorted(grouped[last_fid], key=lambda s: s[0])
+    return (
+        np.asarray([s[1] for s in samples], dtype=float),
+        np.asarray([s[2] for s in samples], dtype=float),
+    )
+
+
 def _read_two_col_csv(
     path: Path, val_col: str
-) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], int]:
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], int, Optional[int]]:
     if not path.exists() or path.stat().st_size == 0:
-        return None, None, 0
-    ts: List[float] = []
-    vs: List[float] = []
-    frames_avg = 0
+        return None, None, 0, None
+    ts, vs = [], []
+    frames_avg, last_fid = 0, None
     with path.open("r", newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for idx, row in enumerate(reader):
+        for idx, row in enumerate(csv.DictReader(f)):
             try:
                 ts.append(float(row["time_s"]))
                 vs.append(float(row[val_col]))
-                if idx == 0 and row.get("frames_averaged"):
-                    frames_avg = int(float(row["frames_averaged"]))
+                if idx == 0:
+                    if row.get("frames_averaged"):
+                        frames_avg = int(float(row["frames_averaged"]))
+                    if row.get("last_frame_id"):
+                        last_fid = int(float(row["last_frame_id"]))
             except (KeyError, TypeError, ValueError):
                 continue
-    if not ts:
-        return None, None, 0
-    return np.asarray(ts, dtype=float), np.asarray(vs, dtype=float), frames_avg
-
-
-def _read_latest_raw_frame(
-    path: Path,
-) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-    if not path.exists() or path.stat().st_size == 0:
-        return None, None
-    last_fid: Optional[int] = None
-    grouped: Dict[int, List[Tuple[float, float]]] = {}
-    with path.open("r", newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            try:
-                fid = int(row["frame_id"])
-                t_val = float(row["time_s"])
-                v_val = float(row["voltage_v"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            last_fid = fid
-            grouped.setdefault(fid, []).append((t_val, v_val))
-    if last_fid is None or last_fid not in grouped:
-        return None, None
-    samples = grouped[last_fid]
     return (
-        np.array([s[0] for s in samples], dtype=float),
-        np.array([s[1] for s in samples], dtype=float),
+        (np.asarray(ts, dtype=float), np.asarray(vs, dtype=float), frames_avg, last_fid)
+        if ts else (None, None, 0, last_fid)
     )
 
 
 def _load_latest_cached_payload(output_root: Path) -> Optional[Dict[str, Any]]:
-    """Fallback to previously acquired data on disk when no live frame is available."""
     folders = _load_existing_timestamp_folders(output_root)
     if not folders:
         return None
-    latest_dir = folders[-1]
-    t_1f, y_1f_avg, f_1f = _read_two_col_csv(
-        latest_dir / "1f_averaged.csv", "average_voltage_v"
-    )
-    t_2f, y_2f_avg, f_2f = _read_two_col_csv(
-        latest_dir / "2f_averaged.csv", "average_voltage_v"
-    )
-
-    t_in: Optional[np.ndarray] = None
-    y_in: Optional[np.ndarray] = None
-    in_path = latest_dir / "input.csv"
+    latest = folders[-1]
+    t_1f, y_1f, f_1f, lid_1f = _read_two_col_csv(latest / "1f_averaged.csv", "average_voltage_v")
+    t_2f, y_2f, f_2f, lid_2f = _read_two_col_csv(latest / "2f_averaged.csv", "average_voltage_v")
+    t_in, y_in, in_fid = None, None, None
+    in_path = latest / "input.csv"
     if in_path.exists() and in_path.stat().st_size > 0:
-        ts, vs = [], []
+        samples = []
         with in_path.open("r", newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
                 try:
-                    ts.append(float(row["time_s"]))
-                    vs.append(float(row["voltage_v"]))
+                    if in_fid is None and row.get("frame_id"):
+                        in_fid = int(float(row["frame_id"]))
+                    samples.append(
+                        (int(row.get("sample_index", len(samples))), float(row["time_s"]), float(row["voltage_v"]))
+                    )
                 except (KeyError, TypeError, ValueError):
                     continue
-        if ts:
-            t_in = np.asarray(ts, dtype=float)
-            y_in = np.asarray(vs, dtype=float)
-
+        if samples:
+            samples.sort(key=lambda s: s[0])
+            t_in = np.asarray([s[1] for s in samples], dtype=float)
+            y_in = np.asarray([s[2] for s in samples], dtype=float)
     raw_dir = output_root / "raw_unaveraged_data"
     t_r1, y_r1 = _read_latest_raw_frame(raw_dir / "1f_100_frames.csv")
     t_r2, y_r2 = _read_latest_raw_frame(raw_dir / "2f_100_frames.csv")
+    ref_span_1f = float(t_1f[-1] - t_1f[0]) if (t_1f is not None and len(t_1f) >= 2) else CAPTURE_SPAN_S
+    ref_span_2f = float(t_2f[-1] - t_2f[0]) if (t_2f is not None and len(t_2f) >= 2) else CAPTURE_SPAN_S
+    if t_r1 is not None and not _timebase_matches(t_r1, ref_span_1f):
+        t_r1, y_r1 = None, None
+    if t_r2 is not None and not _timebase_matches(t_r2, ref_span_2f):
+        t_r2, y_r2 = None, None
 
-    time_s = t_1f if t_1f is not None else (t_2f if t_2f is not None else t_in)
+    time_s = t_in if t_in is not None else (t_1f if t_1f is not None else t_2f)
     if time_s is None:
         return None
-
-    try:
-        cycle_num = int(latest_dir.name.split("_")[-1]) if "_" in latest_dir.name else len(folders)
-    except ValueError:
-        cycle_num = len(folders)
-
+    cycle_num = max([c for c in (lid_1f, lid_2f, in_fid) if c and c > 0] or [len(folders)])
     return {
-        "cycle": cycle_num,
-        "kept_folders": len(folders),
-        "folder": latest_dir.name,
-        "time_s": time_s,
-        "input_v": y_in,
-        "1f_avg_t": t_1f if t_1f is not None else time_s,
-        "1f_avg": y_1f_avg,
-        "2f_avg_t": t_2f if t_2f is not None else time_s,
-        "2f_avg": y_2f_avg,
-        "1f_raw_t": t_r1 if t_r1 is not None else time_s,
-        "1f_raw": y_r1,
-        "2f_raw_t": t_r2 if t_r2 is not None else time_s,
-        "2f_raw": y_r2,
-        "1f_frames": f_1f,
-        "2f_frames": f_2f,
-        "1f_freq_hz": SINE_FREQUENCY_HZ,
-        "2f_freq_hz": 2.0 * SINE_FREQUENCY_HZ,
-        "avg_window": MAX_AVERAGE_FRAMES,
-        "source": "cached",
+        "cycle": cycle_num, "kept_folders": len(folders), "folder": latest.name,
+        "time_s": time_s, "input_v": y_in,
+        "1f_avg_t": t_1f if t_1f is not None else time_s, "1f_avg": y_1f,
+        "2f_avg_t": t_2f if t_2f is not None else time_s, "2f_avg": y_2f,
+        "1f_raw_t": t_r1 if t_r1 is not None else (t_1f if t_1f is not None else time_s), "1f_raw": y_r1,
+        "2f_raw_t": t_r2 if t_r2 is not None else (t_2f if t_2f is not None else time_s), "2f_raw": y_r2,
+        "1f_frames": f_1f, "2f_frames": f_2f,
+        "1f_freq_hz": SINE_FREQUENCY_HZ, "2f_freq_hz": 2.0 * SINE_FREQUENCY_HZ,
+        "avg_window": MAX_AVERAGE_FRAMES, "source": "cached",
     }
 
 
-def _validate_monitor_frame(
-    data: Dict[str, Sequence[float]],
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    time_s = np.asarray(data["time"], dtype=float)
-    input_v = np.asarray(data["ch1"], dtype=float)
-    main_v = np.asarray(data["ch2"], dtype=float)
+def _validate_single_monitor_frame(data: Dict[str, Sequence[float]]) -> Tuple[np.ndarray, np.ndarray]:
+    t = np.asarray(data["time"], dtype=float)
+    y = np.asarray(data["ch1"], dtype=float)
+    if len(t) != SAMPLE_COUNT or len(y) != SAMPLE_COUNT or not (np.all(np.isfinite(t)) and np.all(np.isfinite(y))) or np.any(np.diff(t) <= 0):
+        raise RuntimeError("Lock-In returned an empty or invalid monitor frame.")
+    return t, y
+
+
+def _validate_monitor_frame(data: Dict[str, Sequence[float]]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    t = np.asarray(data["time"], dtype=float)
+    ch1 = np.asarray(data["ch1"], dtype=float)
+    ch2 = np.asarray(data["ch2"], dtype=float)
     if (
-        len(time_s) != SAMPLE_COUNT
-        or len(input_v) != SAMPLE_COUNT
-        or len(main_v) != SAMPLE_COUNT
-        or not np.all(np.isfinite(time_s))
-        or not np.all(np.isfinite(input_v))
-        or not np.all(np.isfinite(main_v))
-        or np.any(np.diff(time_s) <= 0)
+        len(t) != SAMPLE_COUNT or len(ch1) != SAMPLE_COUNT or len(ch2) != SAMPLE_COUNT
+        or not (np.all(np.isfinite(t)) and np.all(np.isfinite(ch1)) and np.all(np.isfinite(ch2)))
+        or np.any(np.diff(t) <= 0)
     ):
         raise RuntimeError("Lock-In returned an empty or invalid monitor frame.")
-    return time_s, input_v, main_v
+    return t, ch1, ch2
 
 
 def _write_single_frame_csv(
-    path: Path,
-    frame_id: int,
-    captured_at: str,
-    harmonic: str,
-    frequency_hz: float,
-    acquisition_seconds: float,
-    time_s: np.ndarray,
-    values: np.ndarray,
+    path: Path, frame_id: int, captured_at: str, harmonic: str, freq_hz: float,
+    acq_s: float, time_s: np.ndarray, values: np.ndarray,
 ) -> None:
-    temporary_path = path.with_suffix(".csv.tmp")
-    with temporary_path.open("w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.writer(csv_file)
-        writer.writerow(FRAME_FIELDS)
-        writer.writerows(
-            [
-                [
-                    frame_id,
-                    captured_at,
-                    harmonic,
-                    frequency_hz,
-                    f"{acquisition_seconds:.9f}",
-                    index,
-                    f"{sample_time:.12g}",
-                    f"{values[index]:.12g}",
-                ]
-                for index, sample_time in enumerate(time_s)
-            ]
+    tmp = path.with_suffix(".csv.tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as cf:
+        w = csv.writer(cf)
+        w.writerow(FRAME_FIELDS)
+        w.writerows(
+            [[frame_id, captured_at, harmonic, freq_hz, f"{acq_s:.9f}", i, f"{time_s[i]:.12g}", f"{values[i]:.12g}"] for i in range(len(time_s))]
         )
-        csv_file.flush()
-    temporary_path.replace(path)
+    tmp.replace(path)
 
 
-def _write_frame_average_csv(
-    path: Path,
-    frame_id: int,
-    average: RollingTraceAverage,
-) -> None:
-    if average.time_s is None or average.mean is None:
-        return
-    temporary_path = path.with_suffix(".csv.tmp")
-    mean_values = average.mean
-    with temporary_path.open("w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.writer(csv_file)
-        writer.writerow(MINIMAL_AVERAGE_FIELDS)
-        writer.writerows(
-            [
-                [
-                    f"{sample_time:.12g}",
-                    f"{mean_values[index]:.12g}",
-                    average.frame_count if index == 0 else "",
-                    average.window_size if index == 0 else "",
-                    frame_id if index == 0 else "",
-                    0 if index == 0 else "",
-                ]
-                for index, sample_time in enumerate(average.time_s)
-            ]
-        )
-        csv_file.flush()
-    temporary_path.replace(path)
-
-
-def _write_unaveraged_window_csv(
-    path: Path,
-    window: RollingUnaveragedWindow,
-) -> None:
-    temporary_path = path.with_suffix(".csv.tmp")
-    with temporary_path.open("w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.writer(csv_file)
-        writer.writerow(FRAME_FIELDS)
-        rows = []
-        for (
-            frame_id,
-            captured_at,
-            harmonic,
-            frequency_hz,
-            acquisition_seconds,
-            time_s,
-            values,
-        ) in window.entries:
-            acq_str = f"{acquisition_seconds:.9f}"
-            for index, sample_time in enumerate(time_s):
-                rows.append(
-                    [
-                        frame_id,
-                        captured_at,
-                        harmonic,
-                        frequency_hz,
-                        acq_str,
-                        index,
-                        f"{sample_time:.12g}",
-                        f"{values[index]:.12g}",
-                    ]
-                )
-        writer.writerows(rows)
-        csv_file.flush()
-    temporary_path.replace(path)
+def _write_unaveraged_window_csv(path: Path, window: RollingUnaveragedWindow) -> None:
+    tmp = path.with_suffix(".csv.tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as cf:
+        w = csv.writer(cf)
+        w.writerow(FRAME_FIELDS)
+        rows = [
+            [fid, ca, h, fhz, f"{acq:.9f}", i, f"{ts[i]:.12g}", f"{vals[i]:.12g}"]
+            for fid, ca, h, fhz, acq, ts, vals in window.entries
+            for i in range(len(ts))
+        ]
+        w.writerows(rows)
+    tmp.replace(path)
 
 
 def _timed(
-    timing_log: Optional[TimingLog],
-    stage: str,
-    operation: Callable[[], T],
-    harmonic: str = "",
-    frame_id: int = 0,
-    details: str = "",
+    timing_log: Optional[TimingLog], stage: str, op: Callable[[], T],
+    harmonic: str = "", frame_id: int = 0, details: str = "",
 ) -> T:
-    started = time.perf_counter()
+    t0 = time.perf_counter()
     try:
-        result = operation()
+        res = op()
     except Exception as exc:
-        if timing_log is not None:
+        if timing_log:
             timing_log.record(
-                stage,
-                time.perf_counter() - started,
-                harmonic=harmonic,
-                frame_id=frame_id,
-                status="failed",
-                details=f"{details}; {type(exc).__name__}: {exc}".strip("; "),
+                stage, time.perf_counter() - t0, harmonic=harmonic, frame_id=frame_id,
+                status="failed", details=f"{details}; {type(exc).__name__}: {exc}".strip("; "),
             )
         raise
-    if timing_log is not None:
-        timing_log.record(
-            stage,
-            time.perf_counter() - started,
-            harmonic=harmonic,
-            frame_id=frame_id,
-            details=details,
-        )
-    return result
+    if timing_log:
+        timing_log.record(stage, time.perf_counter() - t0, harmonic=harmonic, frame_id=frame_id, details=details)
+    return res
 
 
 def _configure_lockin(
-    lockin: LockInAmp,
-    timing_log: Optional[TimingLog] = None,
+    lockin: LockInAmp, timing_log: Optional[TimingLog] = None,
+    lo_frequency_hz: float = SINE_FREQUENCY_HZ, configure_frontend: bool = True,
+    harmonic_label: str = "", monitor_channels: int = 2, monitor1_source: str = "Input1",
 ) -> None:
-    _timed(
-        timing_log,
-        "configure_input_frontend",
-        lambda: lockin.set_frontend(
-            channel=1,
-            coupling=INPUT_COUPLING,
-            impedance=INPUT_IMPEDANCE,
-            attenuation=INPUT_ATTENUATION,
-        ),
-        details=(
-            f"coupling={INPUT_COUPLING}; impedance={INPUT_IMPEDANCE}; "
-            f"attenuation={INPUT_ATTENUATION}"
-        ),
-    )
-    _timed(
-        timing_log,
-        "configure_initial_demodulation",
-        lambda: lockin.set_demodulation(
-            mode="Internal",
-            frequency=SINE_FREQUENCY_HZ,
-            phase=LOCKIN_PHASE_DEG,
-        ),
-        details=f"LO frequency_hz={SINE_FREQUENCY_HZ}; phase_deg={LOCKIN_PHASE_DEG}",
-    )
-    filter_result = _timed(
-        timing_log,
-        "configure_filter",
-        lambda: lockin.set_filter(
-            corner_frequency=LOCKIN_FILTER_HZ,
-            slope=LOCKIN_FILTER_SLOPE,
-        ),
-        details=f"cutoff_hz={LOCKIN_FILTER_HZ}; slope={LOCKIN_FILTER_SLOPE}",
-    )
-    _timed(
-        timing_log,
-        "configure_polar_mode",
-        lambda: lockin.set_polar_mode(range=POLAR_RANGE),
-        details=f"range={POLAR_RANGE}",
-    )
-    _timed(
-        timing_log,
-        "configure_output_sources",
-        lambda: lockin.set_outputs(main="R", aux="Theta"),
-    )
-    _timed(
-        timing_log,
-        "configure_output_gain",
-        lambda: lockin.set_gain(main=LOCKIN_MAIN_GAIN_DB, aux=0.0),
-        details=f"main_gain_db={LOCKIN_MAIN_GAIN_DB}",
-    )
-    _timed(
-        timing_log,
-        "configure_input_monitor",
-        lambda: lockin.set_monitor(1, "Input1"),
-        details="monitor=1; source=Input1",
-    )
-    _timed(
-        timing_log,
-        "configure_demodulated_monitor",
-        lambda: lockin.set_monitor(2, "MainOutput"),
-        details="monitor=2; source=MainOutput (Polar R)",
-    )
-    _timed(
-        timing_log,
-        "configure_timebase",
-        lambda: lockin.set_timebase(0.0, CAPTURE_SPAN_S),
-        details=f"start_s=0.0; stop_s={CAPTURE_SPAN_S}; span_s={CAPTURE_SPAN_S}; samples={SAMPLE_COUNT}",
-    )
-    _timed(
-        timing_log,
-        "configure_initial_trigger",
-        lambda: lockin.set_trigger(mode="Auto", source="ProbeA", level=0.0),
-        details="source=ProbeA (Input1); mode=Auto",
-    )
-    if timing_log is not None:
-        timing_log.record(
-            "configuration_complete",
-            0.0,
-            details=f"effective_filter_corner_hz={filter_result['corner_frequency']}",
-        )
-
-
-def _flush_unaveraged_windows(
-    timing_log: TimingLog,
-    unaveraged_windows: Dict[str, RollingUnaveragedWindow],
-    unaveraged_window_paths: Dict[str, Path],
-    frame_id: int,
-) -> None:
-    for harmonic in ("1f", "2f"):
-        win_obj = unaveraged_windows[harmonic]
-        win_path = unaveraged_window_paths[harmonic]
+    if configure_frontend:
         _timed(
-            timing_log,
-            "save_unaveraged_window_csv",
-            lambda win_path=win_path, win_obj=win_obj: _write_unaveraged_window_csv(
-                win_path, win_obj
-            ),
-            harmonic=harmonic,
-            frame_id=frame_id,
-            details=(
-                f"series={harmonic}; window_frames={win_obj.frame_count}/"
-                f"{win_obj.max_frames}; path={win_path}"
-            ),
+            timing_log, "configure_input_frontend",
+            lambda: lockin.set_frontend(channel=1, coupling=INPUT_COUPLING, impedance=INPUT_IMPEDANCE, attenuation=INPUT_ATTENUATION),
+            harmonic=harmonic_label,
         )
+    _timed(timing_log, "configure_demodulation", lambda: lockin.set_demodulation(mode="Internal", frequency=lo_frequency_hz, phase=LOCKIN_PHASE_DEG), harmonic=harmonic_label)
+    flt = _timed(timing_log, "configure_filter", lambda: lockin.set_filter(corner_frequency=LOCKIN_FILTER_HZ, slope=LOCKIN_FILTER_SLOPE), harmonic=harmonic_label)
+    _timed(timing_log, "configure_polar_mode", lambda: lockin.set_polar_mode(range=POLAR_RANGE), harmonic=harmonic_label)
+    _timed(timing_log, "configure_outputs", lambda: lockin.set_outputs(main="R", aux="Theta"), harmonic=harmonic_label)
+    _timed(timing_log, "configure_gain", lambda: lockin.set_gain(main=LOCKIN_MAIN_GAIN_DB, aux=0.0), harmonic=harmonic_label)
+    _timed(timing_log, "configure_monitor_1", lambda: lockin.set_monitor(1, monitor1_source), harmonic=harmonic_label)
+    if monitor_channels >= 2:
+        _timed(timing_log, "configure_monitor_2", lambda: lockin.set_monitor(2, "MainOutput"), harmonic=harmonic_label)
+    _timed(
+        timing_log, "configure_timebase",
+        lambda: lockin.set_timebase(0.0, CAPTURE_SPAN_S),
+        harmonic=harmonic_label,
+        details=f"start_s=0.0; stop_s={CAPTURE_SPAN_S}; span_s={CAPTURE_SPAN_S}",
+    )
+    _timed(timing_log, "configure_trigger", lambda: lockin.set_trigger(mode="Auto", source="ProbeA", level=0.0), harmonic=harmonic_label)
+    if timing_log:
+        timing_log.record("configuration_complete", 0.0, harmonic=harmonic_label, details=f"corner_hz={flt['corner_frequency']}")
+
+
+def _calibrate_near_peak_trigger(
+    calibration_frames: Sequence[np.ndarray],
+    targets: Sequence[Tuple[str, LockInAmp]],
+    timing_log: Optional[TimingLog] = None,
+    margin_v: float = TRIGGER_PEAK_MARGIN_V,
+) -> float:
+    stacked = np.concatenate([np.asarray(a, dtype=float) for a in calibration_frames])
+    max_v = float(np.max(stacked))
+    if not (-5.0 <= max_v <= 5.0):
+        raise RuntimeError(f"Input 1 peak {max_v:.6g} V outside trigger range (-5 to 5 V).")
+    p90 = float(np.percentile(stacked, 90.0))
+    level_v = float(np.clip(max(p90, max_v - margin_v), -TRIGGER_CLAMP_V, TRIGGER_CLAMP_V))
+    for label, inst in targets:
+        def _apply(i: LockInAmp = inst, lvl: float = level_v) -> None:
+            for kwargs in (
+                {"type": "Edge", "source": "ProbeA", "level": lvl, "mode": "Normal", "edge": "Rising", "hysteresis": TRIGGER_HYSTERESIS_V},
+                {"type": "Edge", "source": "ProbeA", "level": lvl, "mode": "Auto", "edge": "Rising", "hysteresis": TRIGGER_HYSTERESIS_V},
+                {"type": "Edge", "source": "ProbeA", "level": lvl, "mode": "Auto", "edge": "Rising"},
+                {"mode": "Auto", "source": "ProbeA", "level": lvl},
+            ):
+                try:
+                    i.set_trigger(**kwargs)
+                    return
+                except TypeError:
+                    continue
+        _timed(timing_log, "set_near_peak_trigger", _apply, harmonic=label, details=f"level_v={level_v:.6g}; p90={p90:.6g}; max_v={max_v:.6g}")
+    return level_v
+
+
+class _AsyncDiskWriter:
+    def __init__(
+        self, universal_root: Path, timing_log: TimingLog, saved_folders: Deque[Path],
+        windows: Dict[str, RollingUnaveragedWindow], win_paths: Dict[str, Path], write_every: int,
+    ) -> None:
+        self.universal_root, self.timing_log, self.saved_folders = universal_root, timing_log, saved_folders
+        self.windows, self.win_paths, self.write_every = windows, win_paths, write_every
+        self._q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=16)
+        self._error: Optional[BaseException] = None
+        self._last_cycle = 0
+        self._t = threading.Thread(target=self._run, name="lockin-writer", daemon=True)
+        self._t.start()
+
+    def submit(self, job: Dict[str, Any]) -> None:
+        if self._error is not None:
+            raise self._error
+        self._q.put(job)
+
+    def _run(self) -> None:
+        try:
+            while True:
+                job = self._q.get()
+                if job is None:
+                    self._q.task_done()
+                    break
+                try:
+                    self._process(job)
+                finally:
+                    self._q.task_done()
+        except BaseException as exc:
+            self._error = exc
+            _log_err("writer", exc)
+
+    def _process(self, job: Dict[str, Any]) -> None:
+        cid, scid, dt = job["cycle_count"], job["session_cycles"], job["cycle_dt"]
+        results, snaps, meta = job["cycle_results"], job["avg_snapshots"], job["avg_meta"]
+        tdir = _timed(self.timing_log, "create_timestamp_folder", lambda: create_timestamp_folder(self.universal_root, dt), frame_id=cid)
+        for h, _ in HARMONICS:
+            fhz, acq, ca, ts, _inv, mv = results[h]
+            at, am = snaps[h]
+            fc, ws = meta[h]
+            avg_path = tdir / f"{h}_averaged.csv"
+
+            def _save_avg(p: Path = avg_path, t: np.ndarray = at, m: np.ndarray = am, c: int = fc, w_sz: int = ws, k: int = cid) -> None:
+                tmp = p.with_suffix(".csv.tmp")
+                with tmp.open("w", newline="", encoding="utf-8") as cf:
+                    w = csv.writer(cf)
+                    w.writerow(MINIMAL_AVERAGE_FIELDS)
+                    w.writerows(
+                        [[f"{t[i]:.12g}", f"{m[i]:.12g}", c if i == 0 else "", w_sz if i == 0 else "", k if i == 0 else "", 0 if i == 0 else ""] for i in range(len(t))]
+                    )
+                tmp.replace(p)
+
+            _timed(self.timing_log, "save_averaged_frame", _save_avg, harmonic=h, frame_id=cid)
+            self.windows[h].add(cid, ca, h, fhz, acq, ts, mv)
+        if scid % self.write_every == 0:
+            for h in ("1f", "2f"):
+                _timed(self.timing_log, "save_unaveraged_window_csv", lambda h=h: _write_unaveraged_window_csv(self.win_paths[h], self.windows[h]), harmonic=h, frame_id=cid)
+        fhz, acq, ca, ts, inv, _ = results["1f"]
+        _timed(self.timing_log, "save_input_frame", lambda: _write_single_frame_csv(tdir / "input.csv", cid, ca, "input", fhz, acq, ts, inv), harmonic="input", frame_id=cid)
+        self.saved_folders.append(tdir)
+        _prune_folders(self.saved_folders)
+        self._last_cycle = cid
+
+    def close(self, flush_windows: bool) -> Optional[BaseException]:
+        self._q.put(None)
+        self._t.join(timeout=30.0)
+        if flush_windows and self._last_cycle > 0 and self._error is None:
+            try:
+                for h in ("1f", "2f"):
+                    _timed(
+                        self.timing_log,
+                        "save_unaveraged_window_csv",
+                        lambda h=h: _write_unaveraged_window_csv(self.win_paths[h], self.windows[h]),
+                        harmonic=h,
+                        frame_id=self._last_cycle,
+                    )
+            except Exception as exc:
+                self._error = exc
+                _log_err("writer-flush", exc)
+        return self._error
+
+
+class MokuSessionHolder:
+    """Keeps the configured Moku connection warm across Stop/Start cycles inside the GUI."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.owner: Any = None
+        self.lockin_1f: Any = None
+        self.lockin_2f: Any = None
+        self.ip_address: str = ""
+        self.capture_mode: str = ""
+        self.cal_input_t: Optional[np.ndarray] = None
+        self.cal_input_v: Optional[np.ndarray] = None
+        self.cal_trough_idx: int = 0
+        self.ref_input_rolled: Optional[np.ndarray] = None
+        self.cur_freq: float = SINE_FREQUENCY_HZ
+
+    def matches(self, ip_address: str, capture_mode: str) -> bool:
+        with self._lock:
+            return (
+                self.owner is not None
+                and self.lockin_1f is not None
+                and self.ip_address == ip_address
+                and self.capture_mode == capture_mode
+            )
+
+    def info(self) -> Tuple[bool, str, str]:
+        with self._lock:
+            return (self.owner is not None, self.ip_address, self.capture_mode)
+
+    def store(
+        self,
+        owner: Any,
+        lockin_1f: Any,
+        lockin_2f: Any,
+        ip_address: str,
+        capture_mode: str,
+        cal_input_t: Optional[np.ndarray],
+        cal_input_v: Optional[np.ndarray],
+        cal_trough_idx: int,
+        ref_input_rolled: Optional[np.ndarray],
+        cur_freq: float,
+    ) -> None:
+        with self._lock:
+            self.owner = owner
+            self.lockin_1f = lockin_1f
+            self.lockin_2f = lockin_2f
+            self.ip_address = ip_address
+            self.capture_mode = capture_mode
+            self.cal_input_t = cal_input_t
+            self.cal_input_v = cal_input_v
+            self.cal_trough_idx = cal_trough_idx
+            self.ref_input_rolled = ref_input_rolled
+            self.cur_freq = cur_freq
+
+    def update_freq(self, cur_freq: float) -> None:
+        with self._lock:
+            self.cur_freq = cur_freq
+
+    def release(self, timing_log: Optional[TimingLog] = None) -> Optional[BaseException]:
+        with self._lock:
+            owner = self.owner
+            self.owner = None
+            self.lockin_1f = None
+            self.lockin_2f = None
+            self.ip_address = ""
+            self.capture_mode = ""
+            self.cal_input_t = None
+            self.cal_input_v = None
+            self.cal_trough_idx = 0
+            self.ref_input_rolled = None
+            self.cur_freq = SINE_FREQUENCY_HZ
+        if owner is None:
+            return None
+        try:
+            if timing_log is not None:
+                _timed(timing_log, "release_lockin_ownership", owner.relinquish_ownership)
+            else:
+                owner.relinquish_ownership()
+            return None
+        except Exception as exc:
+            _log_err("relinquish", exc)
+            return exc
 
 
 def run_capture(
@@ -856,370 +1053,316 @@ def run_capture(
     stop_event: threading.Event,
     average_window: int = MAX_AVERAGE_FRAMES,
     max_valid_cycles: Optional[int] = None,
-    max_valid_frames: Optional[int] = None,
     window_write_every: int = DEFAULT_WINDOW_WRITE_EVERY,
+    ema_alpha: float = EMA_ALPHA,
+    ema_fast_alpha: float = EMA_FAST_ALPHA,
+    ema_jump_sigma: float = EMA_JUMP_SIGMA,
+    capture_mode: str = DEFAULT_CAPTURE_MODE,
+    roll_to_trough: bool = True,
     timing_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     frame_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    session_holder: Optional[MokuSessionHolder] = None,
+    state_callback: Optional[Callable[[str, str], None]] = None,
 ) -> None:
-    if max_valid_cycles is not None and max_valid_frames is not None:
-        raise ValueError("Specify only one maximum frame count.")
-    if max_valid_frames is not None:
-        max_valid_cycles = max_valid_frames
-    if max_valid_cycles is not None and max_valid_cycles < 1:
-        raise ValueError("The maximum frame count must be at least 1.")
+    if capture_mode not in CAPTURE_MODES:
+        raise ValueError(f"capture_mode must be one of {CAPTURE_MODES}.")
     if window_write_every < 1:
         raise ValueError("window_write_every must be at least 1.")
-
+    if max_valid_cycles is not None and max_valid_cycles < 1:
+        raise ValueError("max_valid_cycles must be at least 1 when specified.")
     universal_root = universal_lockin_only_root(output_root)
-    effective_window = min(max(1, average_window), MAX_AVERAGE_FRAMES)
     universal_root.mkdir(parents=True, exist_ok=True)
     raw_dir = universal_root / "raw_unaveraged_data"
     raw_dir.mkdir(parents=True, exist_ok=True)
-
     LATEST_TIMING_TRACKER.reset()
     timing_log = TimingLog(universal_root / "task_timing.csv", task_id)
-    lockin: Optional[LockInAmp] = None
-    result_status = "stopped"
-    result_details = ""
+    owner: Any = None
+    lockin_1f: Any = None
+    lockin_2f: Any = None
+    reused_session = False
+    status, details = "stopped", ""
+    saved_folders = _load_existing_timestamp_folders(universal_root)
+    avgs = {h: AdaptiveEMATraceAverage(ema_alpha, ema_fast_alpha, ema_jump_sigma) for h in ("1f", "2f")}
+    win_cap = min(max(1, average_window), MAX_WINDOW_FRAMES)
+    windows = {h: RollingUnaveragedWindow(win_cap) for h in ("1f", "2f")}
+    win_paths = {h: raw_dir / f"{h}_100_frames.csv" for h in ("1f", "2f")}
+    last_ids = [
+        _sync_from_existing_raw_window(win_paths[h], avgs[h], windows[h])
+        for h in ("1f", "2f")
+    ]
+    writer = _AsyncDiskWriter(universal_root, timing_log, saved_folders, windows, win_paths, window_write_every)
+    cycle_count = max(len(saved_folders), *last_ids)
+    session_cycles = 0
+    cal_input_t: Optional[np.ndarray] = None
+    cal_input_v: Optional[np.ndarray] = None
+    cal_trough_idx: int = 0
+    ref_input_rolled: Optional[np.ndarray] = None
+    cur_freq = SINE_FREQUENCY_HZ
 
-    saved_folders: Deque[Path] = _load_existing_timestamp_folders(universal_root)
-    harmonic_averages = {
-        "1f": RollingTraceAverage(effective_window),
-        "2f": RollingTraceAverage(effective_window),
-    }
-    unaveraged_windows = {
-        "1f": RollingUnaveragedWindow(min(effective_window, MAX_WINDOW_FRAMES)),
-        "2f": RollingUnaveragedWindow(min(effective_window, MAX_WINDOW_FRAMES)),
-    }
-    unaveraged_window_paths = {
-        "1f": raw_dir / "1f_100_frames.csv",
-        "2f": raw_dir / "2f_100_frames.csv",
-    }
+    def _emit_state(kind: str, text: str) -> None:
+        if state_callback is not None:
+            state_callback(kind, text)
 
-    last_1f_id = _sync_from_existing_raw_window(
-        unaveraged_window_paths["1f"],
-        harmonic_averages["1f"],
-        unaveraged_windows["1f"],
-    )
-    last_2f_id = _sync_from_existing_raw_window(
-        unaveraged_window_paths["2f"],
-        harmonic_averages["2f"],
-        unaveraged_windows["2f"],
-    )
-    cycle_count = max(last_1f_id, last_2f_id)
+    def _acquire_one(
+        inst: LockInAmp, h: str, fhz: float, wait_reacquire: bool = True
+    ) -> Tuple[float, float, str, np.ndarray, np.ndarray, np.ndarray]:
+        t0 = time.perf_counter()
+        raw = inst.get_data(wait_reacquire=wait_reacquire, timeout=GET_DATA_TIMEOUT_S)
+        acq = time.perf_counter() - t0
+        ca = datetime.now().astimezone().isoformat(timespec="microseconds")
+        if capture_mode == "dual":
+            ts, mv = _validate_single_monitor_frame(raw)
+            inv = cal_input_v if cal_input_v is not None else np.zeros_like(mv)
+            ref_t = cal_input_t if (cal_input_t is not None and len(cal_input_t) == len(inv)) else ts
+        else:
+            ts, inv, mv = _validate_monitor_frame(raw)
+            ref_t = ts
 
-    try:
-        lockin = _timed(
-            timing_log,
-            "connect_lockin",
-            lambda: LockInAmp(ip_address, force_connect=True),
-            details=f"ip={ip_address}; standalone Lock-In",
-        )
-        _configure_lockin(lockin, timing_log)
-
-        calibration_started = time.perf_counter()
-        calibration_data = lockin.get_data(wait_reacquire=True, timeout=60)
-        calibration_duration = time.perf_counter() - calibration_started
-        LATEST_TIMING_TRACKER.record("input", calibration_duration, cycle_id=cycle_count)
-        if timing_callback is not None:
+        LATEST_TIMING_TRACKER.record(h, acq, cycle_id=cycle_count + 1)
+        if capture_mode == "single" and h == "1f":
+            LATEST_TIMING_TRACKER.record("input", acq, cycle_id=cycle_count + 1, update_latest=False)
+        if timing_callback:
             timing_callback(LATEST_TIMING_TRACKER.snapshot())
         timing_log.record(
-            "trigger_calibration_acquisition",
-            calibration_duration,
-            harmonic="input",
-            details="calibration frame is not saved or averaged",
+            "raw_frame_acquisition", acq, harmonic=h, frame_id=cycle_count + 1,
+            details=f"mode={capture_mode}; roll={roll_to_trough}; pts={len(ts)}",
         )
-        _, calibration_input, _ = _timed(
-            timing_log,
-            "validate_trigger_calibration",
-            lambda: _validate_monitor_frame(calibration_data),
-            harmonic="input",
-        )
-        peak_v = float(np.max(calibration_input))
-        if not -5.0 <= peak_v <= 5.0:
-            raise RuntimeError(
-                f"Input 1 peak {peak_v:.6g} V is outside the trigger range (-5 to 5 V)."
-            )
-        _timed(
-            timing_log,
-            "set_input_peak_trigger",
-            lambda: lockin.set_trigger(
-                type="Edge",
-                source="ProbeA",
-                level=peak_v,
-                mode="Auto",
-                edge="Rising",
-            ),
-            harmonic="input",
-            details=f"first_input_frame_peak_v={peak_v:.9g}",
-        )
-        _timed(
-            timing_log,
-            "discard_trigger_settling_frame",
-            lambda: lockin.get_data(wait_reacquire=True, timeout=60),
-            harmonic="input",
-        )
+        return fhz, acq, ca, ref_t, inv, mv
 
-        current_frequency_hz = SINE_FREQUENCY_HZ
-        session_cycles = 0
-        while not stop_event.is_set():
-            cycle_results: Dict[
-                str, Tuple[float, float, str, np.ndarray, np.ndarray, np.ndarray]
-            ] = {}
-
-            for harmonic, frequency_hz in HARMONICS:
-                if stop_event.is_set():
-                    break
-                if frequency_hz != current_frequency_hz:
-                    _timed(
-                        timing_log,
-                        "change_local_oscillator",
-                        lambda: lockin.set_demodulation(
-                            mode="Internal",
-                            frequency=frequency_hz,
-                            phase=LOCKIN_PHASE_DEG,
-                        ),
-                        harmonic=harmonic,
-                        details=f"LO frequency_hz={frequency_hz}",
-                    )
-                    current_frequency_hz = frequency_hz
-                    _timed(
-                        timing_log,
-                        "discard_lo_settling_frame",
-                        lambda: lockin.get_data(wait_reacquire=True, timeout=60),
-                        harmonic=harmonic,
-                    )
-
-                acquisition_started = time.perf_counter()
-                try:
-                    data = lockin.get_data(wait_reacquire=True, timeout=60)
-                except Exception as exc:
-                    timing_log.record(
-                        "raw_frame_acquisition",
-                        time.perf_counter() - acquisition_started,
-                        harmonic=harmonic,
-                        status="failed",
-                        details=f"{type(exc).__name__}: {exc}",
-                    )
-                    raise
-                acquisition_seconds = time.perf_counter() - acquisition_started
-                LATEST_TIMING_TRACKER.record(
-                    harmonic, acquisition_seconds, cycle_id=cycle_count + 1
-                )
-                if timing_callback is not None:
-                    timing_callback(LATEST_TIMING_TRACKER.snapshot())
-                captured_at = datetime.now().astimezone().isoformat(
-                    timespec="microseconds"
-                )
-                time_s, input_v, main_v = _timed(
+    try:
+        if session_holder is not None and session_holder.matches(ip_address, capture_mode):
+            owner = session_holder.owner
+            lockin_1f = session_holder.lockin_1f
+            lockin_2f = session_holder.lockin_2f
+            cal_input_t = session_holder.cal_input_t
+            cal_input_v = session_holder.cal_input_v
+            cal_trough_idx = session_holder.cal_trough_idx
+            ref_input_rolled = session_holder.ref_input_rolled
+            cur_freq = session_holder.cur_freq
+            reused_session = True
+            timing_log.record("reuse_warm_session", 0.0, details=f"mode={capture_mode}")
+            _emit_state("acquiring", f"Acquiring · {capture_mode} (warm session)")
+        else:
+            if session_holder is not None:
+                session_holder.release(timing_log)
+            _emit_state("connecting", f"Connecting · {capture_mode}")
+            if capture_mode == "dual":
+                mim = _timed(
                     timing_log,
-                    "validate_raw_frame",
-                    lambda: _validate_monitor_frame(data),
-                    harmonic=harmonic,
-                    frame_id=cycle_count + 1,
+                    "connect_multi_instrument",
+                    lambda: MultiInstrument(ip_address, num_slots=2, force_connect=True, no_check_version=True),
                 )
-                timing_log.record(
-                    "raw_frame_acquisition",
-                    acquisition_seconds,
-                    harmonic=harmonic,
-                    frame_id=cycle_count + 1,
-                    details=f"LO frequency_hz={frequency_hz}",
+                owner = mim
+                lockin_1f = _timed(timing_log, "deploy_lockin_1f", lambda: mim.set_instrument(1, LockInAmp), harmonic="1f")
+                lockin_2f = _timed(timing_log, "deploy_lockin_2f", lambda: mim.set_instrument(2, LockInAmp), harmonic="2f")
+                _timed(timing_log, "configure_mim_connections", lambda: mim.set_connections(connections=[{"source": "Input1", "destination": "Slot1InA"}, {"source": "Input1", "destination": "Slot2InA"}]))
+                _timed(timing_log, "configure_frontend", lambda: mim.set_frontend(channel=1, coupling=INPUT_COUPLING, impedance=INPUT_IMPEDANCE, attenuation=INPUT_ATTENUATION))
+                _configure_lockin(lockin_1f, timing_log, HARMONICS[0][1], False, "1f", 1, "Input1")
+                _configure_lockin(lockin_2f, timing_log, HARMONICS[1][1], False, "2f", 1, "MainOutput")
+            else:
+                lockin_1f = _timed(
+                    timing_log,
+                    "connect_lockin",
+                    lambda: LockInAmp(ip_address, force_connect=True, no_check_version=True),
                 )
-                cycle_results[harmonic] = (
-                    frequency_hz,
-                    acquisition_seconds,
-                    captured_at,
-                    time_s,
-                    input_v,
-                    main_v,
-                )
+                lockin_2f = None
+                owner = lockin_1f
+                _configure_lockin(lockin_1f, timing_log)
 
-            if stop_event.is_set() or len(cycle_results) != len(HARMONICS):
+            cal_frames = []
+            cal_times = []
+            for idx in range(TRIGGER_CALIBRATION_FRAMES):
+                raw_cal = lockin_1f.get_data(wait_reacquire=False, timeout=GET_DATA_TIMEOUT_S)
+                t_cal, v_cal = _validate_single_monitor_frame(raw_cal) if capture_mode == "dual" else _validate_monitor_frame(raw_cal)[:2]
+                cal_times.append(t_cal)
+                cal_frames.append(v_cal)
+                timing_log.record("trigger_calibration_acquisition", 0.0, harmonic="calibration", frame_id=idx + 1)
+            cal_input_t = cal_times[-1].copy()
+            cal_input_v = cal_frames[-1].copy()
+            cal_trough_idx = _find_ramp_trough_index(cal_input_v)
+            ref_input_rolled = np.roll(cal_input_v, -cal_trough_idx)
+
+            if capture_mode == "dual" and lockin_2f is not None:
+                # MIM slots expose only 1 monitor channel (ProbeA). Once switched to MainOutput,
+                # an Input1 Normal trigger level can never fire and causes a 60 s timeout.
+                # Keep ProbeA trigger in Auto mode and phase-align live 1f/2f frames in software.
+                _timed(
+                    timing_log,
+                    "configure_dual_auto_trigger",
+                    lambda: (
+                        lockin_1f.set_monitor(1, "MainOutput"),
+                        lockin_1f.set_trigger(mode="Auto", source="ProbeA", level=0.0),
+                        lockin_2f.set_trigger(mode="Auto", source="ProbeA", level=0.0),
+                    ),
+                    harmonic="all",
+                    details=f"cal_input_peak_v={float(np.max(np.concatenate(cal_frames))):.6g}; reason=single_monitor_slot",
+                )
+                lockin_1f.get_data(wait_reacquire=True, timeout=GET_DATA_TIMEOUT_S)
+                lockin_2f.get_data(wait_reacquire=True, timeout=GET_DATA_TIMEOUT_S)
+            else:
+                _calibrate_near_peak_trigger(cal_frames, [("input", lockin_1f)], timing_log)
+                lockin_1f.get_data(wait_reacquire=True, timeout=GET_DATA_TIMEOUT_S)
+
+            if session_holder is not None:
+                session_holder.store(
+                    owner=owner,
+                    lockin_1f=lockin_1f,
+                    lockin_2f=lockin_2f,
+                    ip_address=ip_address,
+                    capture_mode=capture_mode,
+                    cal_input_t=cal_input_t,
+                    cal_input_v=cal_input_v,
+                    cal_trough_idx=cal_trough_idx,
+                    ref_input_rolled=ref_input_rolled,
+                    cur_freq=cur_freq,
+                )
+            _emit_state("acquiring", f"Acquiring · {capture_mode}")
+
+        while not stop_event.is_set():
+            results: Dict[str, Tuple[float, float, str, np.ndarray, np.ndarray, np.ndarray]] = {}
+            if capture_mode == "dual" and lockin_2f is not None:
+                def _fetch_dual_pair() -> None:
+                    results["1f"] = _acquire_one(lockin_1f, HARMONICS[0][0], HARMONICS[0][1], wait_reacquire=True)
+                    if stop_event.is_set():
+                        return
+                    results["2f"] = _acquire_one(lockin_2f, HARMONICS[1][0], HARMONICS[1][1], wait_reacquire=True)
+
+                _timed(timing_log, "cycle_parallel_acquisition", _fetch_dual_pair, harmonic="all", frame_id=cycle_count + 1)
+            else:
+                order = HARMONICS if session_cycles % 2 == 0 else tuple(reversed(HARMONICS))
+                for h, fhz in order:
+                    if stop_event.is_set():
+                        break
+                    if fhz != cur_freq:
+                        _timed(
+                            timing_log,
+                            "change_local_oscillator",
+                            lambda fhz=fhz: lockin_1f.set_demodulation(mode="Internal", frequency=fhz, phase=LOCKIN_PHASE_DEG),
+                            harmonic=h,
+                            frame_id=cycle_count + 1,
+                        )
+                        cur_freq = fhz
+                        if session_holder is not None:
+                            session_holder.update_freq(cur_freq)
+                        _timed(
+                            timing_log,
+                            "discard_lo_settling_frame",
+                            lambda: lockin_1f.get_data(wait_reacquire=True, timeout=GET_DATA_TIMEOUT_S),
+                            harmonic=h,
+                            frame_id=cycle_count + 1,
+                        )
+                    results[h] = _acquire_one(lockin_1f, h, fhz, wait_reacquire=True)
+            if stop_event.is_set() or len(results) != len(HARMONICS):
                 break
+
+            f1, acq1, ca1, t1, in1, mv1 = results["1f"]
+            f2, acq2, ca2, t2, in2, mv2 = results["2f"]
+            used_trough = 0
+            if roll_to_trough:
+                if capture_mode == "dual":
+                    used_trough = cal_trough_idx
+                    t_rot, in_rot, mv1_rot, mv2_rot, _ = _roll_frame_to_ramp_start(
+                        t1, in1, mv1, mv2, trough_idx=cal_trough_idx
+                    )
+                    # Because dual-mode slots trigger in Auto mode independently, align each
+                    # live harmonic to its own EMA reference using circular cross-correlation.
+                    mv1_locked, lag_1f = _align_trace_to_reference(avgs["1f"].mean, mv1_rot, max_lag=None, min_score=0.75)
+                    mv2_locked, lag_2f = _align_trace_to_reference(avgs["2f"].mean, mv2_rot, max_lag=None, min_score=0.75)
+                    results["1f"] = (f1, acq1, ca1, t_rot, in_rot, mv1_locked)
+                    results["2f"] = (f2, acq2, ca2, t_rot, in_rot, mv2_locked)
+                    timing_log.record(
+                        "trigger_lock_align", 0.0, harmonic="all", frame_id=cycle_count + 1,
+                        details=f"trough={used_trough}; lag_1f={lag_1f}; lag_2f={lag_2f}; mode=dual_xcorr",
+                    )
+                else:
+                    shared_trough = _find_ramp_trough_index(in1)
+                    t_rot, in_rot, mv1_rot, mv2_rot, used_trough = _roll_frame_to_ramp_start(
+                        t1, in1, mv1, mv2, trough_idx=shared_trough
+                    )
+                    in_locked, mv1_locked, mv2_locked, lag_applied = _lock_frame_pair_to_reference(
+                        ref_input_rolled, in_rot, mv1_rot, mv2_rot, trough_idx=0, max_lag=128
+                    )
+                    results["1f"] = (f1, acq1, ca1, t_rot, in_locked, mv1_locked)
+                    results["2f"] = (f2, acq2, ca2, t_rot, in_locked, mv2_locked)
+                    timing_log.record(
+                        "trigger_lock_align", 0.0, harmonic="all", frame_id=cycle_count + 1,
+                        details=f"trough={used_trough}; lag_samples={lag_applied}; mode=single_input_ref",
+                    )
+            else:
+                t_zero = np.asarray(t1, dtype=float) - float(t1[0])
+                results["1f"] = (f1, acq1, ca1, t_zero, in1, mv1)
+                results["2f"] = (f2, acq2, ca2, t_zero, in2, mv2)
 
             cycle_count += 1
             session_cycles += 1
-            cycle_dt = datetime.now().astimezone()
-            timestamp_dir = _timed(
-                timing_log,
-                "create_timestamp_folder",
-                lambda: create_timestamp_folder(universal_root, cycle_dt),
-                frame_id=cycle_count,
+            dt = datetime.now().astimezone()
+            snaps, meta = {}, {}
+            for h, _ in HARMONICS:
+                _, _, _, ts, _, mv = results[h]
+                avgs[h].add(ts, mv)
+                snaps[h] = (avgs[h].time_s.copy(), avgs[h].mean.copy())
+                meta[h] = (avgs[h].frame_count, avgs[h].window_size)
+            timing_log.record(
+                "circular_roll_align", 0.0, harmonic="all", frame_id=cycle_count,
+                details=f"roll={roll_to_trough}; trough_idx={used_trough}",
             )
-
-            for harmonic, _ in HARMONICS:
-                (
-                    frequency_hz,
-                    acquisition_seconds,
-                    captured_at,
-                    time_s,
-                    _input_v,
-                    main_v,
-                ) = cycle_results[harmonic]
-
-                avg_obj = harmonic_averages[harmonic]
-                _timed(
-                    timing_log,
-                    "compute_rolling_average",
-                    lambda avg_obj=avg_obj, time_s=time_s, main_v=main_v: avg_obj.add(
-                        time_s, main_v
-                    ),
-                    harmonic=harmonic,
-                    frame_id=cycle_count,
-                    details=f"series={harmonic}; window={avg_obj.window_size}",
-                )
-                avg_path = timestamp_dir / f"{harmonic}_averaged.csv"
-                _timed(
-                    timing_log,
-                    "save_averaged_frame",
-                    lambda avg_path=avg_path, avg_obj=avg_obj: _write_frame_average_csv(
-                        avg_path, cycle_count, avg_obj
-                    ),
-                    harmonic=harmonic,
-                    frame_id=cycle_count,
-                    details=(
-                        f"series={harmonic}; frames_averaged={avg_obj.frame_count}; "
-                        f"path={avg_path}"
-                    ),
-                )
-
-                win_obj = unaveraged_windows[harmonic]
-                _timed(
-                    timing_log,
-                    "update_unaveraged_window",
-                    lambda win_obj=win_obj, captured_at=captured_at, harmonic=harmonic, frequency_hz=frequency_hz, acquisition_seconds=acquisition_seconds, time_s=time_s, main_v=main_v: win_obj.add(
-                        cycle_count,
-                        captured_at,
-                        harmonic,
-                        frequency_hz,
-                        acquisition_seconds,
-                        time_s,
-                        main_v,
-                    ),
-                    harmonic=harmonic,
-                    frame_id=cycle_count,
-                    details=(
-                        f"series={harmonic}; window_frames={win_obj.frame_count}/"
-                        f"{win_obj.max_frames}"
-                    ),
-                )
-
-            if session_cycles % window_write_every == 0:
-                _flush_unaveraged_windows(
-                    timing_log,
-                    unaveraged_windows,
-                    unaveraged_window_paths,
-                    cycle_count,
-                )
-
-            (
-                in_freq_hz,
-                in_acq_s,
-                in_captured_at,
-                in_time_s,
-                in_values,
-                _in_main_v,
-            ) = cycle_results["1f"]
-            LATEST_TIMING_TRACKER.record("input", in_acq_s, cycle_id=cycle_count)
-            input_path = timestamp_dir / "input.csv"
-            _timed(
-                timing_log,
-                "save_input_frame",
-                lambda: _write_single_frame_csv(
-                    input_path,
-                    cycle_count,
-                    in_captured_at,
-                    "input",
-                    in_freq_hz,
-                    in_acq_s,
-                    in_time_s,
-                    in_values,
-                ),
-                harmonic="input",
-                frame_id=cycle_count,
-                details=f"path={input_path}",
-            )
-
-            saved_folders.append(timestamp_dir)
-            _prune_old_timestamp_folders(saved_folders, MAX_SAVED_TIMESTAMP_FOLDERS)
-
-            snap = LATEST_TIMING_TRACKER.snapshot()
-            if timing_callback is not None:
-                timing_callback(snap)
-            if frame_callback is not None:
-                frame_callback(
-                    {
-                        "cycle": cycle_count,
-                        "kept_folders": len(saved_folders),
-                        "folder": timestamp_dir.name,
-                        "time_s": cycle_results["1f"][3],
-                        "input_v": cycle_results["1f"][4],
-                        "1f_avg_t": harmonic_averages["1f"].time_s,
-                        "1f_avg": harmonic_averages["1f"].mean,
-                        "2f_avg_t": harmonic_averages["2f"].time_s,
-                        "2f_avg": harmonic_averages["2f"].mean,
-                        "1f_raw_t": cycle_results["1f"][3],
-                        "1f_raw": cycle_results["1f"][5],
-                        "2f_raw_t": cycle_results["2f"][3],
-                        "2f_raw": cycle_results["2f"][5],
-                        "1f_frames": harmonic_averages["1f"].frame_count,
-                        "2f_frames": harmonic_averages["2f"].frame_count,
-                        "1f_freq_hz": cycle_results["1f"][0],
-                        "2f_freq_hz": cycle_results["2f"][0],
-                        "avg_window": effective_window,
-                        "timing": snap,
-                        "source": "live",
-                    }
-                )
+            writer.submit({
+                "cycle_count": cycle_count, "session_cycles": session_cycles,
+                "cycle_dt": dt, "cycle_results": results, "avg_snapshots": snaps, "avg_meta": meta,
+            })
+            if frame_callback:
+                frame_callback({
+                    "cycle": cycle_count, "kept_folders": min(len(saved_folders) + 1, MAX_SAVED_TIMESTAMP_FOLDERS),
+                    "folder": dt.strftime("%Y-%m-%d_%H-%M-%S_%f"),
+                    "time_s": results["1f"][3], "input_v": results["1f"][4],
+                    "1f_avg_t": snaps["1f"][0], "1f_avg": snaps["1f"][1],
+                    "2f_avg_t": snaps["2f"][0], "2f_avg": snaps["2f"][1],
+                    "1f_raw_t": results["1f"][3], "1f_raw": results["1f"][5],
+                    "2f_raw_t": results["2f"][3], "2f_raw": results["2f"][5],
+                    "1f_frames": meta["1f"][0], "2f_frames": meta["2f"][0],
+                    "1f_ema_alpha": avgs["1f"].last_alpha, "2f_ema_alpha": avgs["2f"].last_alpha,
+                    "1f_max_z": avgs["1f"].last_max_z, "2f_max_z": avgs["2f"].last_max_z,
+                    "1f_ema_triggered": avgs["1f"].last_triggered, "2f_ema_triggered": avgs["2f"].last_triggered,
+                    "ema_alpha": ema_alpha, "capture_mode": capture_mode,
+                    "1f_freq_hz": results["1f"][0], "2f_freq_hz": results["2f"][0],
+                    "avg_window": meta["1f"][1], "trough_idx": used_trough, "source": "live",
+                })
             if max_valid_cycles is not None and session_cycles >= max_valid_cycles:
                 stop_event.set()
                 break
-        result_status = "completed"
+        status = "completed"
     except Exception as exc:
-        result_status = "failed"
-        result_details = f"{type(exc).__name__}: {exc}"
+        status, details = "failed", f"{type(exc).__name__}: {exc}"
+        _log_err("capture", exc)
         raise
     finally:
-        if cycle_count > 0:
+        werr = writer.close(flush_windows=session_cycles > 0)
+        if werr is not None and status != "failed":
+            status, details = "failed", f"Writer error: {type(werr).__name__}: {werr}"
+        keep_alive = session_holder is not None and status == "completed" and werr is None
+        if keep_alive and session_holder is not None:
+            session_holder.update_freq(cur_freq)
+            _emit_state("connected", f"Connected · {capture_mode} (warm)")
+        elif session_holder is not None:
+            r_err = session_holder.release(timing_log)
+            if r_err is not None and status != "failed":
+                status, details = "failed", f"Failed to release Lock-In ownership: {type(r_err).__name__}: {r_err}"
+            _emit_state("disconnected", "Disconnected")
+        elif owner is not None:
             try:
-                _flush_unaveraged_windows(
-                    timing_log,
-                    unaveraged_windows,
-                    unaveraged_window_paths,
-                    cycle_count,
-                )
-            except Exception:
-                pass
-        if lockin is not None:
-            try:
-                _timed(
-                    timing_log,
-                    "release_lockin_ownership",
-                    lockin.relinquish_ownership,
-                )
+                _timed(timing_log, "release_lockin_ownership", owner.relinquish_ownership)
             except Exception as exc:
-                if result_status != "failed":
-                    result_status = "failed"
-                    result_details = (
-                        f"Failed to release Lock-In ownership: "
-                        f"{type(exc).__name__}: {exc}"
-                    )
-        final_details = result_details or f"valid_cycles={cycle_count}"
-        total_elapsed_s = timing_log.finish(result_status, final_details)
+                _log_err("relinquish", exc)
+                if status != "failed":
+                    status, details = "failed", f"Failed to release Lock-In ownership: {type(exc).__name__}: {exc}"
+        final_details = details or f"mode={capture_mode}; roll={roll_to_trough}; warm={reused_session}; valid_cycles={session_cycles}"
+        total_s = timing_log.finish(status, final_details)
         try:
-            _write_timing_reports(
-                output_root=universal_root,
-                task_id=task_id,
-                status=result_status,
-                completed_cycles=cycle_count,
-                kept_folders=len(saved_folders),
-                total_elapsed_s=total_elapsed_s,
-                details=final_details,
-            )
-        except Exception:
-            pass
-    if result_status == "failed":
-        raise RuntimeError(result_details)
+            _write_timing_reports(universal_root, task_id, status, cycle_count, len(saved_folders), total_s, final_details)
+        except Exception as exc:
+            _log_err("timing-report", exc)
+    if status == "failed":
+        raise RuntimeError(details)
 
 
 def launch_gui(
@@ -1227,6 +1370,12 @@ def launch_gui(
     average_window: int,
     output_root: Path,
     window_write_every: int = DEFAULT_WINDOW_WRITE_EVERY,
+    ema_alpha: float = EMA_ALPHA,
+    ema_fast_alpha: float = EMA_FAST_ALPHA,
+    ema_jump_sigma: float = EMA_JUMP_SIGMA,
+    capture_mode: str = DEFAULT_CAPTURE_MODE,
+    roll_to_trough: bool = True,
+    display_offset_ms: float = DEFAULT_DISPLAY_OFFSET_MS,
 ) -> None:
     import tkinter as tk
     from tkinter import ttk
@@ -1234,157 +1383,190 @@ def launch_gui(
     from matplotlib.figure import Figure
 
     universal_root = universal_lockin_only_root(output_root)
+    display_root = _display_root_label(universal_root)
+    disp_offset_ms = float(display_offset_ms)
 
     root = tk.Tk()
-    root.title("Moku Lock-In Capture · lockin_only")
-    root.geometry("1280x820")
-    root.configure(bg="#0B1120")
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("photonicslab.photodetector.moku")
+        except Exception:
+            pass
+    root.title(APP_TITLE)
+    root.geometry("1320x850")
+    root.minsize(1080, 660)
+    root.configure(bg="#090F1D")
+
+    header_icon_img = None
+    try:
+        if ICON_ICO_PATH.exists():
+            root.iconbitmap(default=str(ICON_ICO_PATH))
+    except Exception:
+        pass
+    try:
+        if ICON_PNG_PATH.exists():
+            from PIL import Image, ImageTk
+            _pil_icon = Image.open(ICON_PNG_PATH).convert("RGBA")
+            _win_icon = ImageTk.PhotoImage(_pil_icon.resize((64, 64), Image.Resampling.LANCZOS))
+            root.iconphoto(True, _win_icon)
+            header_icon_img = ImageTk.PhotoImage(_pil_icon.resize((36, 36), Image.Resampling.LANCZOS))
+            # Keep strong references on root so Tk never garbage-collects the icons
+            root._app_icons = (_win_icon, header_icon_img)  # type: ignore[attr-defined]
+    except Exception:
+        header_icon_img = None
 
     style = ttk.Style(root)
     style.theme_use("clam")
-    style.configure("Dark.TFrame", background="#0B1120")
-    style.configure("Dark.TLabel", background="#0B1120", foreground="#E2E8F0", font=("Segoe UI", 9))
-    style.configure(
-        "Dark.TEntry",
-        fieldbackground="#111827",
-        foreground="#F8FAFC",
-        insertcolor="#38BDF8",
-        bordercolor="#334155",
-        padding=(6, 3),
-    )
-    style.configure(
-        "Dark.TSpinbox",
-        fieldbackground="#111827",
-        foreground="#F8FAFC",
-        arrowcolor="#38BDF8",
-        bordercolor="#334155",
-        padding=(4, 3),
-    )
-    style.configure("Badge.TLabel", background="#1E293B", foreground="#38BDF8", padding=(8, 3))
-    style.configure("Accent.TButton", background="#0284C7", foreground="#FFFFFF", padding=(10, 4))
-    style.map("Accent.TButton", background=[("active", "#0369A1")])
-    style.configure("Stop.TButton", background="#B91C1C", foreground="#FFFFFF", padding=(10, 4))
-    style.map("Stop.TButton", background=[("active", "#991B1B")])
-    style.configure("Tool.TButton", background="#1E293B", foreground="#E2E8F0", padding=(8, 3))
+    for name, opts in [
+        ("Dark.TFrame", {"background": "#090F1D"}),
+        ("Bar.TFrame", {"background": "#0F172A"}),
+        ("Dark.TLabel", {"background": "#0F172A", "foreground": "#CBD5E1", "font": ("Segoe UI", 9)}),
+        ("Dark.TCheckbutton", {"background": "#0F172A", "foreground": "#E2E8F0", "font": ("Segoe UI", 9)}),
+        ("Dark.TEntry", {"fieldbackground": "#1E293B", "foreground": "#F8FAFC", "insertcolor": "#38BDF8", "bordercolor": "#334155"}),
+        ("Dark.TSpinbox", {"fieldbackground": "#1E293B", "foreground": "#F8FAFC", "insertcolor": "#38BDF8", "bordercolor": "#334155", "arrowcolor": "#94A3B8"}),
+        ("Dark.TCombobox", {"fieldbackground": "#1E293B", "foreground": "#F8FAFC", "background": "#1E293B", "bordercolor": "#334155", "arrowcolor": "#94A3B8"}),
+        ("Badge.TLabel", {"background": "#1E293B", "foreground": "#38BDF8", "padding": (10, 4), "font": ("Segoe UI Semibold", 9)}),
+        ("Accent.TButton", {"background": "#0284C7", "foreground": "#FFFFFF", "padding": (12, 5), "font": ("Segoe UI Semibold", 9), "borderwidth": 0}),
+        ("Stop.TButton", {"background": "#DC2626", "foreground": "#FFFFFF", "padding": (10, 5), "font": ("Segoe UI Semibold", 9), "borderwidth": 0}),
+        ("Ghost.TButton", {"background": "#1E293B", "foreground": "#E2E8F0", "padding": (9, 5), "font": ("Segoe UI", 9), "borderwidth": 0}),
+        ("Tool.TButton", {"background": "#1E293B", "foreground": "#CBD5E1", "padding": (8, 4), "font": ("Segoe UI", 9), "borderwidth": 0}),
+    ]:
+        style.configure(name, **opts)
+    style.map("Accent.TButton", background=[("active", "#0369A1"), ("disabled", "#1E3A5F")], foreground=[("disabled", "#64748B")])
+    style.map("Stop.TButton", background=[("active", "#B91C1C"), ("disabled", "#3F1D24")], foreground=[("disabled", "#7F4750")])
+    style.map("Ghost.TButton", background=[("active", "#334155"), ("disabled", "#0F172A")], foreground=[("disabled", "#475569")])
     style.map("Tool.TButton", background=[("active", "#334155")])
+    style.map("Dark.TCheckbutton", background=[("active", "#0F172A")])
+    style.map("Dark.TCombobox", fieldbackground=[("readonly", "#1E293B")], foreground=[("readonly", "#F8FAFC")])
 
     stop_event = threading.Event()
+    session_holder = MokuSessionHolder()
     worker_thread: Optional[threading.Thread] = None
+    ui_events: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+    closing_deadline: Optional[float] = None
     latest_payload: Dict[str, Any] = _load_latest_cached_payload(universal_root) or {}
     payload_lock = threading.Lock()
-    payload_version = 0
-    rendered_version = -1
-
-    zoom_state = {"xmin": 0.0, "xmax": CAPTURE_SPAN_MS}
+    payload_version, rendered_version = 0, -1
+    active_bounds = {"xmin": disp_offset_ms, "xmax": disp_offset_ms + CAPTURE_SPAN_MS}
+    zoom_state = {"xmin": disp_offset_ms, "xmax": disp_offset_ms + CAPTURE_SPAN_MS}
     drag_state: Dict[str, Any] = {
-        "active": False,
-        "ax": None,
-        "anchor_x": None,
-        "anchor_xmin": 0.0,
-        "anchor_xmax": CAPTURE_SPAN_MS,
-        "last_draw_ts": 0.0,
+        "active": False, "ax": None, "anchor_x": None,
+        "anchor_xmin": disp_offset_ms, "anchor_xmax": disp_offset_ms + CAPTURE_SPAN_MS, "last_draw_ts": 0.0,
     }
     smooth_buffers: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+    anim_state: Dict[str, Any] = {
+        "active": False,
+        "start_ts": 0.0,
+        "starts": {},
+        "targets": {},
+        "t_arrays": {},
+    }
+    blit_state: Dict[str, Any] = {"bg": None, "in_draw": False, "ready": False}
     last_draw_ts = 0.0
 
-    header = ttk.Frame(root, style="Dark.TFrame", padding=(10, 8))
-    header.pack(fill=tk.X)
+    # ── Row 1: Branded Header Banner ─────────────────────────────────────────
+    banner = tk.Frame(root, bg="#0F172A", highlightthickness=1, highlightbackground="#1E293B")
+    banner.pack(fill=tk.X)
 
-    controls_left = ttk.Frame(header, style="Dark.TFrame")
-    controls_left.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    brand = tk.Frame(banner, bg="#0F172A", padx=14, pady=9)
+    brand.pack(side=tk.LEFT)
+    if header_icon_img is not None:
+        tk.Label(brand, image=header_icon_img, bg="#0F172A", bd=0).pack(side=tk.LEFT, padx=(0, 10))
+    title_col = tk.Frame(brand, bg="#0F172A")
+    title_col.pack(side=tk.LEFT)
+    tk.Label(title_col, text="Photonics Lab", font=("Segoe UI", 14, "bold"), bg="#0F172A", fg="#F8FAFC").pack(anchor="w")
+    tk.Label(title_col, text="Photodetector  ·  Moku Lock-In 1f / 2f", font=("Segoe UI", 9), bg="#0F172A", fg="#38BDF8").pack(anchor="w")
 
-    ttk.Label(controls_left, text="Moku IP", style="Dark.TLabel").pack(side=tk.LEFT)
-    ip_var = tk.StringVar(value=ip_address)
-    ttk.Entry(controls_left, textvariable=ip_var, width=16, style="Dark.TEntry").pack(
-        side=tk.LEFT, padx=(4, 12)
+    conn_pill_var = tk.StringVar(value="○ Disconnected")
+    conn_pill = tk.Label(
+        brand, textvariable=conn_pill_var, font=("Segoe UI Semibold", 8),
+        bg="#1E293B", fg="#94A3B8", padx=10, pady=4,
     )
+    conn_pill.pack(side=tk.LEFT, padx=(16, 0))
 
-    ttk.Label(controls_left, text="Avg Window", style="Dark.TLabel").pack(side=tk.LEFT)
-    avg_var = tk.IntVar(value=min(max(1, average_window), MAX_AVERAGE_FRAMES))
-    ttk.Spinbox(
-        controls_left,
-        from_=1,
-        to=MAX_AVERAGE_FRAMES,
-        textvariable=avg_var,
-        width=6,
-        style="Dark.TSpinbox",
-    ).pack(side=tk.LEFT, padx=(4, 12))
+    avg_timing_var = tk.StringVar(value=_format_avg_timing_label(LATEST_TIMING_TRACKER.snapshot()))
+    hud_frame = tk.Frame(banner, bg="#090F1D", highlightthickness=1, highlightbackground="#0284C7", padx=12, pady=6)
+    hud_frame.pack(side=tk.RIGHT, padx=14, pady=8)
+    tk.Label(hud_frame, text="ACQUISITION TIMING", font=("Segoe UI Semibold", 7), bg="#090F1D", fg="#38BDF8").pack(anchor="e")
+    tk.Label(hud_frame, textvariable=avg_timing_var, justify=tk.RIGHT, font=("Consolas", 9, "bold"), bg="#090F1D", fg="#E2E8F0").pack(anchor="e")
 
-    start_btn = ttk.Button(controls_left, text="Start Capture", style="Accent.TButton")
-    stop_btn = ttk.Button(controls_left, text="Stop", style="Stop.TButton", state=tk.DISABLED)
+    # ── Row 2: Control Toolbar ───────────────────────────────────────────────
+    toolbar = tk.Frame(root, bg="#090F1D", padx=10, pady=7)
+    toolbar.pack(fill=tk.X)
+
+    ctrl_card = tk.Frame(toolbar, bg="#0F172A", highlightthickness=1, highlightbackground="#1E293B", padx=10, pady=5)
+    ctrl_card.pack(side=tk.LEFT)
+
+    ttk.Label(ctrl_card, text="Moku IP", style="Dark.TLabel").pack(side=tk.LEFT)
+    ip_var = tk.StringVar(value=ip_address)
+    ttk.Entry(ctrl_card, textvariable=ip_var, width=14, style="Dark.TEntry").pack(side=tk.LEFT, padx=(5, 10))
+
+    ttk.Label(ctrl_card, text="Mode", style="Dark.TLabel").pack(side=tk.LEFT)
+    mode_var = tk.StringVar(value=capture_mode if capture_mode in CAPTURE_MODES else DEFAULT_CAPTURE_MODE)
+    ttk.Combobox(ctrl_card, textvariable=mode_var, values=list(CAPTURE_MODES), state="readonly", width=7, style="Dark.TCombobox").pack(side=tk.LEFT, padx=(5, 10))
+
+    ttk.Label(ctrl_card, text="EMA α", style="Dark.TLabel").pack(side=tk.LEFT)
+    ema_alpha_var = tk.StringVar(value=f"{ema_alpha:.2f}")
+    ttk.Spinbox(ctrl_card, from_=0.01, to=1.00, increment=0.01, textvariable=ema_alpha_var, width=5, style="Dark.TSpinbox").pack(side=tk.LEFT, padx=(5, 10))
+
+    roll_var = tk.BooleanVar(value=roll_to_trough)
+    ttk.Checkbutton(ctrl_card, text="Roll to Trough", variable=roll_var, style="Dark.TCheckbutton").pack(side=tk.LEFT, padx=(0, 2))
+
+    actions = tk.Frame(toolbar, bg="#090F1D")
+    actions.pack(side=tk.LEFT, padx=(10, 0))
+    start_btn = ttk.Button(actions, text="▶ Start Capture", style="Accent.TButton")
+    stop_btn = ttk.Button(actions, text="■ Stop", style="Stop.TButton", state=tk.DISABLED)
+    disconnect_btn = ttk.Button(actions, text="Disconnect", style="Ghost.TButton", state=tk.DISABLED)
     start_btn.pack(side=tk.LEFT, padx=(0, 6))
-    stop_btn.pack(side=tk.LEFT, padx=(0, 12))
+    stop_btn.pack(side=tk.LEFT, padx=(0, 6))
+    disconnect_btn.pack(side=tk.LEFT, padx=(0, 10))
 
-    zoom_in_btn = ttk.Button(controls_left, text="Zoom In", style="Tool.TButton")
-    zoom_out_btn = ttk.Button(controls_left, text="Zoom Out", style="Tool.TButton")
-    reset_zoom_btn = ttk.Button(controls_left, text="Reset Zoom", style="Tool.TButton")
-    zoom_in_btn.pack(side=tk.LEFT, padx=(0, 4))
-    zoom_out_btn.pack(side=tk.LEFT, padx=(0, 4))
-    reset_zoom_btn.pack(side=tk.LEFT, padx=(0, 12))
+    zoom_in_btn = ttk.Button(actions, text="＋ Zoom", style="Tool.TButton")
+    zoom_out_btn = ttk.Button(actions, text="－ Zoom", style="Tool.TButton")
+    reset_zoom_btn = ttk.Button(actions, text="⟲ Reset", style="Tool.TButton")
+    zoom_in_btn.pack(side=tk.LEFT, padx=(0, 3))
+    zoom_out_btn.pack(side=tk.LEFT, padx=(0, 3))
+    reset_zoom_btn.pack(side=tk.LEFT)
 
     cycle_badge_var = tk.StringVar(
+        value=f"Cycles: {latest_payload.get('cycle', 0)}  |  Saved: {latest_payload.get('kept_folders', 0)}/{MAX_SAVED_TIMESTAMP_FOLDERS}"
+    )
+    ttk.Label(toolbar, textvariable=cycle_badge_var, style="Badge.TLabel").pack(side=tk.RIGHT)
+
+    # ── Row 3: Slim Status Strip ─────────────────────────────────────────────
+    status_bar = tk.Frame(root, bg="#0F172A", highlightthickness=1, highlightbackground="#1E293B")
+    status_bar.pack(fill=tk.X, padx=10, pady=(0, 6))
+    status_dot = tk.Label(status_bar, text="●", bg="#0F172A", fg="#38BDF8", font=("Segoe UI", 9))
+    status_dot.pack(side=tk.LEFT, padx=(10, 4), pady=3)
+    status_var = tk.StringVar(
         value=(
-            f"Cycles: {latest_payload.get('cycle', 0)}  |  "
-            f"Folders: {latest_payload.get('kept_folders', 0)}/{MAX_SAVED_TIMESTAMP_FOLDERS}"
+            f"Cached ({latest_payload.get('folder')}) · Shared trough roll · {display_root}"
+            if latest_payload else f"Ready · Shared trough roll · {display_root}"
         )
     )
-    ttk.Label(controls_left, textvariable=cycle_badge_var, style="Badge.TLabel").pack(side=tk.LEFT)
+    tk.Label(status_bar, textvariable=status_var, anchor="w", bg="#0F172A", fg="#94A3B8", font=("Consolas", 9), pady=3).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-    avg_timing_var = tk.StringVar(
-        value=_format_avg_timing_label(LATEST_TIMING_TRACKER.snapshot())
-    )
-    avg_timing_banner = tk.Label(
-        header,
-        textvariable=avg_timing_var,
-        justify=tk.RIGHT,
-        font=("Consolas", 9, "bold"),
-        bg="#0F172A",
-        fg="#38BDF8",
-        highlightbackground="#38BDF8",
-        highlightthickness=1,
-        padx=12,
-        pady=6,
-    )
-    avg_timing_banner.pack(side=tk.RIGHT)
-
-    status_init = (
-        f"Showing cached data ({latest_payload.get('folder')}) · Hold & drag to pan · {universal_root}"
-        if latest_payload
-        else f"Ready · Hold & drag to pan · {universal_root}"
-    )
-    status_var = tk.StringVar(value=status_init)
-    tk.Label(
-        root,
-        textvariable=status_var,
-        anchor="w",
-        bg="#111827",
-        fg="#94A3B8",
-        font=("Consolas", 9),
-        padx=12,
-        pady=4,
-    ).pack(fill=tk.X, padx=10, pady=(0, 6))
-
-    fig = Figure(figsize=(12.2, 6.6), dpi=100, facecolor="#0B1120")
-    gs = fig.add_gridspec(3, 2, left=0.08, right=0.98, top=0.94, bottom=0.09, hspace=0.46, wspace=0.18)
-
-    ax_in = fig.add_subplot(gs[0, :], facecolor="#111827")
-    ax_1f_avg = fig.add_subplot(gs[1, 0], facecolor="#111827")
-    ax_1f_raw = fig.add_subplot(gs[1, 1], facecolor="#111827")
-    ax_2f_avg = fig.add_subplot(gs[2, 0], facecolor="#111827")
-    ax_2f_raw = fig.add_subplot(gs[2, 1], facecolor="#111827")
-
-    panels_cfg = [
-        ("input", "input", "#38BDF8", "Input 1 (mV)", SINE_FREQUENCY_HZ, False, ax_in),
-        ("1f_avg", "1f", "#34D399", "1f Avg (mV)", SINE_FREQUENCY_HZ, True, ax_1f_avg),
-        ("1f_raw", "1f", "#6EE7B7", "1f Raw (mV)", SINE_FREQUENCY_HZ, False, ax_1f_raw),
-        ("2f_avg", "2f", "#FBBF24", "2f Avg (mV)", 2.0 * SINE_FREQUENCY_HZ, True, ax_2f_avg),
-        ("2f_raw", "2f", "#FDE68A", "2f Raw (mV)", 2.0 * SINE_FREQUENCY_HZ, False, ax_2f_raw),
+    fig = Figure(figsize=(12.6, 6.8), dpi=100, facecolor="#090F1D")
+    gs = fig.add_gridspec(3, 2, left=0.075, right=0.982, top=0.935, bottom=0.08, hspace=0.50, wspace=0.16)
+    axes_map = {
+        "input": fig.add_subplot(gs[0, :], facecolor="#0F172A"),
+        "1f_avg": fig.add_subplot(gs[1, 0], facecolor="#0F172A"),
+        "1f_raw": fig.add_subplot(gs[1, 1], facecolor="#0F172A"),
+        "2f_avg": fig.add_subplot(gs[2, 0], facecolor="#0F172A"),
+        "2f_raw": fig.add_subplot(gs[2, 1], facecolor="#0F172A"),
+    }
+    all_axes = list(axes_map.values())
+    panel_cfg = [
+        ("input", "input", "#38BDF8", "Input 1 (mV)", SINE_FREQUENCY_HZ, False),
+        ("1f_avg", "1f", "#34D399", "1f EMA (mV)", SINE_FREQUENCY_HZ, True),
+        ("1f_raw", "1f", "#6EE7B7", "1f Raw (mV)", SINE_FREQUENCY_HZ, False),
+        ("2f_avg", "2f", "#FBBF24", "2f EMA (mV)", 2.0 * SINE_FREQUENCY_HZ, True),
+        ("2f_raw", "2f", "#FDE68A", "2f Raw (mV)", 2.0 * SINE_FREQUENCY_HZ, False),
     ]
-
     panel_objs: Dict[str, Dict[str, Any]] = {}
-    all_axes: List[Any] = []
-    for key, harmonic, color, ylabel, default_freq, show_frames, ax in panels_cfg:
-        all_axes.append(ax)
+    for key, h, col, ylabel, dfreq, has_badge in panel_cfg:
+        ax = axes_map[key]
         ax.tick_params(colors="#CBD5E1", labelsize=8.5)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
@@ -1392,64 +1574,71 @@ def launch_gui(
         ax.spines["bottom"].set_color("#334155")
         ax.grid(True, linestyle="--", linewidth=0.5, color="#1E293B")
         ax.set_ylabel(ylabel, color="#E2E8F0", fontsize=8.5)
-        ax.set_xlim(0.0, CAPTURE_SPAN_MS)
-        line, = ax.plot([], [], color=color, lw=1.25, animated=False)
-        peak_pt, = ax.plot(
-            [],
-            [],
-            marker="o",
-            markersize=7.0,
-            color="#F43F5E",
-            markeredgecolor="#FFFFFF",
-            markeredgewidth=1.0,
-            linestyle="None",
-            zorder=15,
+        ax.set_xlim(active_bounds["xmin"], active_bounds["xmax"])
+        line, = ax.plot([], [], color=col, lw=1.25, animated=True)
+        pt, = ax.plot([], [], marker="o", markersize=7.0, color="#F43F5E", markeredgecolor="#FFFFFF", linestyle="None", zorder=15, animated=True)
+        hdr = ax.set_title(
+            f"{key.replace('_', ' ').upper()}  |  Peak: -- mV  |  t_peak: -- ms  |  Freq: {_format_freq_label(dfreq)}",
+            loc="left", color="#E2E8F0", fontsize=8.2, pad=4,
         )
-        t_hdr = ax.set_title(
-            f"{key.replace('_', ' ').upper()}  |  Peak: -- mV  |  t_peak: -- ms  |  Freq: {_format_freq_label(default_freq)}",
-            loc="left",
-            color="#E2E8F0",
-            fontsize=8.2,
-            pad=4,
-        )
-        badge = None
-        if show_frames:
-            badge = ax.text(
-                0.99,
-                0.90,
-                f"Frames: 0/{MAX_AVERAGE_FRAMES}",
-                transform=ax.transAxes,
-                ha="right",
-                va="top",
-                fontsize=8.0,
-                family="monospace",
-                color=color,
-                bbox=dict(
-                    boxstyle="round,pad=0.22",
-                    facecolor="#0F172A",
-                    edgecolor="#334155",
-                    alpha=0.88,
-                ),
+        badge = (
+            ax.text(
+                0.99, 0.90, f"EMA α={ema_alpha:.2f} | n=0",
+                transform=ax.transAxes, ha="right", va="top", fontsize=8.0,
+                family="monospace", color=col,
+                bbox=dict(boxstyle="round,pad=0.22", facecolor="#0F172A", edgecolor="#334155", alpha=0.88),
             )
+            if has_badge else None
+        )
         panel_objs[key] = {
-            "harmonic": harmonic,
-            "default_freq": default_freq,
-            "ax": ax,
-            "line": line,
-            "peak_pt": peak_pt,
-            "title": t_hdr,
-            "badge": badge,
-            "last_title": "",
-            "last_badge": "",
+            "harmonic": h, "default_freq": dfreq, "ax": ax, "line": line, "peak_pt": pt,
+            "title": hdr, "badge": badge, "last_title": "", "last_badge": "",
         }
-
-    ax_2f_avg.set_xlabel("Time (ms)", color="#E2E8F0", fontsize=8.5)
-    ax_2f_raw.set_xlabel("Time (ms)", color="#E2E8F0", fontsize=8.5)
+    axes_map["2f_avg"].set_xlabel("Time (ms)", color="#E2E8F0", fontsize=8.5)
+    axes_map["2f_raw"].set_xlabel("Time (ms)", color="#E2E8F0", fontsize=8.5)
 
     canvas = FigureCanvasTkAgg(fig, master=root)
     canvas_widget = canvas.get_tk_widget()
-    canvas_widget.configure(bg="#0B1120", highlightthickness=0)
+    canvas_widget.configure(bg="#090F1D", highlightthickness=0)
     canvas_widget.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+
+    def _draw_animated_artists() -> None:
+        for p in panel_objs.values():
+            p["ax"].draw_artist(p["line"])
+            p["ax"].draw_artist(p["peak_pt"])
+
+    def _on_mpl_draw(_event) -> None:
+        if blit_state["in_draw"]:
+            return
+        blit_state["in_draw"] = True
+        try:
+            blit_state["bg"] = canvas.copy_from_bbox(fig.bbox)
+            _draw_animated_artists()
+        finally:
+            blit_state["in_draw"] = False
+
+    def _full_draw() -> None:
+        blit_state["ready"] = True
+        canvas.draw()
+        # _on_mpl_draw captures clean bg and draws animated artists on top.
+        if blit_state["bg"] is None:
+            blit_state["bg"] = canvas.copy_from_bbox(fig.bbox)
+            _draw_animated_artists()
+        canvas.blit(fig.bbox)
+
+    def _blit_draw() -> None:
+        if not blit_state["ready"] or blit_state["bg"] is None:
+            _full_draw()
+            return
+        canvas.restore_region(blit_state["bg"])
+        _draw_animated_artists()
+        canvas.blit(fig.bbox)
+
+    def _on_resize(_event) -> None:
+        blit_state["bg"] = None
+
+    canvas.mpl_connect("draw_event", _on_mpl_draw)
+    canvas.mpl_connect("resize_event", _on_resize)
 
     def _set_hold_cursor(active: bool) -> None:
         if not active:
@@ -1460,95 +1649,72 @@ def launch_gui(
         except tk.TclError:
             canvas_widget.configure(cursor="hand2")
 
-    def _set_axes_xlim(new_xmin: float, new_xmax: float) -> None:
-        span = max(0.5, min(CAPTURE_SPAN_MS, new_xmax - new_xmin))
-        clamped_min = max(0.0, min(new_xmin, CAPTURE_SPAN_MS - span))
-        clamped_max = clamped_min + span
-        zoom_state["xmin"] = clamped_min
-        zoom_state["xmax"] = clamped_max
+    def _set_xlim(xmin: float, xmax: float) -> None:
+        bmin, bmax = active_bounds["xmin"], active_bounds["xmax"]
+        span = max(0.5, min(max(0.5, bmax - bmin), xmax - xmin))
+        cmin = max(bmin, min(xmin, bmax - span))
+        zoom_state["xmin"], zoom_state["xmax"] = cmin, cmin + span
         for ax in all_axes:
-            ax.set_xlim(clamped_min, clamped_max)
+            ax.set_xlim(zoom_state["xmin"], zoom_state["xmax"])
 
     def _apply_zoom(factor: float, center_ms: Optional[float] = None) -> None:
         cur_xmin, cur_xmax = zoom_state["xmin"], zoom_state["xmax"]
-        span = max(0.5, min(CAPTURE_SPAN_MS, (cur_xmax - cur_xmin) * factor))
+        max_span = max(0.5, active_bounds["xmax"] - active_bounds["xmin"])
+        span = max(0.5, min(max_span, (cur_xmax - cur_xmin) * factor))
         if center_ms is None:
             center_ms = 0.5 * (cur_xmin + cur_xmax)
-        _set_axes_xlim(center_ms - 0.5 * span, center_ms + 0.5 * span)
-        canvas.draw_idle()
-
-    def _reset_zoom() -> None:
-        _set_axes_xlim(0.0, CAPTURE_SPAN_MS)
-        canvas.draw_idle()
+        _set_xlim(center_ms - 0.5 * span, center_ms + 0.5 * span)
+        _full_draw()
 
     def _on_press(event) -> None:
-        if event.inaxes not in all_axes or event.button not in (1, 2):
+        if event.inaxes not in all_axes or event.button not in (1, 2) or event.xdata is None:
             return
-        if event.xdata is None:
-            return
-        drag_state["active"] = True
-        drag_state["ax"] = event.inaxes
-        drag_state["anchor_x"] = float(event.xdata)
-        drag_state["anchor_xmin"] = zoom_state["xmin"]
-        drag_state["anchor_xmax"] = zoom_state["xmax"]
+        drag_state.update({
+            "active": True, "ax": event.inaxes, "anchor_x": float(event.xdata),
+            "anchor_xmin": zoom_state["xmin"], "anchor_xmax": zoom_state["xmax"],
+        })
         _set_hold_cursor(True)
 
     def _on_motion(event) -> None:
-        if not drag_state["active"] or drag_state["anchor_x"] is None:
-            return
-        if event.inaxes != drag_state["ax"] or event.xdata is None:
+        if not drag_state["active"] or drag_state["anchor_x"] is None or event.inaxes != drag_state["ax"] or event.xdata is None:
             return
         delta = float(event.xdata) - drag_state["anchor_x"]
         span = drag_state["anchor_xmax"] - drag_state["anchor_xmin"]
-        new_xmin = max(0.0, min(drag_state["anchor_xmin"] - delta, CAPTURE_SPAN_MS - span))
+        bmin, bmax = active_bounds["xmin"], active_bounds["xmax"]
+        new_xmin = max(bmin, min(drag_state["anchor_xmin"] - delta, bmax - span))
         if abs(new_xmin - zoom_state["xmin"]) < 1e-4:
             return
-        _set_axes_xlim(new_xmin, new_xmin + span)
+        _set_xlim(new_xmin, new_xmin + span)
         now = time.perf_counter()
         if (now - drag_state["last_draw_ts"]) >= PAN_DRAW_INTERVAL_S:
             drag_state["last_draw_ts"] = now
-            canvas.draw_idle()
+            _full_draw()
 
     def _on_release(event) -> None:
         if event.button in (1, 2) and drag_state["active"]:
-            drag_state["active"] = False
-            drag_state["ax"] = None
-            drag_state["anchor_x"] = None
+            drag_state.update({"active": False, "ax": None, "anchor_x": None})
             _set_hold_cursor(False)
-            canvas.draw_idle()
+            _full_draw()
 
-    def _on_figure_leave(_event) -> None:
+    def _on_leave(_event) -> None:
         if drag_state["active"]:
-            drag_state["active"] = False
-            drag_state["ax"] = None
-            drag_state["anchor_x"] = None
+            drag_state.update({"active": False, "ax": None, "anchor_x": None})
             _set_hold_cursor(False)
 
     def _on_scroll(event) -> None:
         if event.inaxes not in all_axes:
             return
-        center = (
-            float(event.xdata)
-            if event.xdata is not None
-            else 0.5 * (zoom_state["xmin"] + zoom_state["xmax"])
-        )
-        if event.step > 0 or getattr(event, "button", None) == "up":
-            _apply_zoom(0.7, center_ms=center)
-        else:
-            _apply_zoom(1.4, center_ms=center)
+        center = float(event.xdata) if event.xdata is not None else 0.5 * (zoom_state["xmin"] + zoom_state["xmax"])
+        _apply_zoom(0.7 if (event.step > 0 or getattr(event, "button", None) == "up") else 1.4, center_ms=center)
 
     canvas.mpl_connect("button_press_event", _on_press)
     canvas.mpl_connect("motion_notify_event", _on_motion)
     canvas.mpl_connect("button_release_event", _on_release)
-    canvas.mpl_connect("figure_leave_event", _on_figure_leave)
+    canvas.mpl_connect("figure_leave_event", _on_leave)
     canvas.mpl_connect("scroll_event", _on_scroll)
     zoom_in_btn.config(command=lambda: _apply_zoom(0.7))
     zoom_out_btn.config(command=lambda: _apply_zoom(1.4))
-    reset_zoom_btn.config(command=_reset_zoom)
-
-    def on_timing(snap: Dict[str, Any]) -> None:
-        text = _format_avg_timing_label(snap)
-        root.after(0, lambda t=text: avg_timing_var.set(t))
+    reset_zoom_btn.config(command=lambda: (_set_xlim(active_bounds["xmin"], active_bounds["xmax"]), _full_draw()))
 
     def on_frame(data: Dict[str, Any]) -> None:
         nonlocal payload_version
@@ -1557,241 +1723,337 @@ def launch_gui(
             latest_payload.update(data)
             payload_version += 1
 
-    def start_capture() -> None:
-        nonlocal worker_thread
+    def _apply_conn_pill(kind: str, text: str) -> None:
+        palette = {
+            "disconnected": ("○ " + text, "#1E293B", "#94A3B8", "#38BDF8"),
+            "connecting": ("◌ " + text, "#451A03", "#FBBF24", "#F59E0B"),
+            "connected": ("● " + text, "#064E3B", "#34D399", "#10B981"),
+            "acquiring": ("● " + text, "#0C4A6E", "#38BDF8", "#38BDF8"),
+            "error": ("● " + text, "#450A0A", "#F87171", "#EF4444"),
+        }
+        label, bg, fg, dot = palette.get(kind, palette["disconnected"])
+        conn_pill_var.set(label)
+        conn_pill.configure(bg=bg, fg=fg)
+        status_dot.configure(fg=dot)
+
+    def _refresh_disconnect_btn() -> None:
+        alive = worker_thread is not None and worker_thread.is_alive()
+        has_conn, _, _ = session_holder.info()
+        disconnect_btn.config(state=(tk.NORMAL if (has_conn and not alive) else tk.DISABLED))
+
+    def disconnect_moku() -> None:
         if worker_thread is not None and worker_thread.is_alive():
             return
-        address = ip_var.get().strip()
-        if not address:
-            status_var.set("Enter your Moku IP address (or set MOKU_IP env var).")
+        disconnect_btn.config(state=tk.DISABLED)
+        status_var.set("Releasing Moku connection...")
+        def _rel() -> None:
+            err = session_holder.release()
+            if err is not None:
+                ui_events.put(("status", f"Disconnect error · {type(err).__name__}: {err}"))
+                ui_events.put(("conn", ("error", "Disconnect error")))
+            else:
+                ui_events.put(("status", f"Disconnected · Moku released · {display_root}"))
+                ui_events.put(("conn", ("disconnected", "Disconnected")))
+            ui_events.put(("refresh_btns", None))
+        threading.Thread(target=_rel, daemon=True).start()
+
+    def start_capture() -> None:
+        nonlocal worker_thread
+        if worker_thread and worker_thread.is_alive():
             return
+        addr = ip_var.get().strip()
+        if not addr:
+            status_var.set("Enter Moku IP address.")
+            return
+        try:
+            alpha = float(ema_alpha_var.get().strip())
+            if not 0.0 < alpha <= 1.0:
+                raise ValueError
+        except ValueError:
+            status_var.set("EMA α must be in (0, 1].")
+            return
+        mode = mode_var.get().strip() or DEFAULT_CAPTURE_MODE
+        if mode not in CAPTURE_MODES:
+            status_var.set(f"Mode must be one of {CAPTURE_MODES}.")
+            return
+        use_roll = bool(roll_var.get())
         stop_event.clear()
         start_btn.config(state=tk.DISABLED)
         stop_btn.config(state=tk.NORMAL)
+        disconnect_btn.config(state=tk.DISABLED)
         task_id = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S_%f")
-        status_var.set(f"Capturing (resuming sync · {task_id}) · {universal_root}")
+        trigger_note = "Input1 peak trigger" if mode == "single" else "Auto trigger + xcorr align"
+        warm = session_holder.matches(addr, mode)
+        _apply_conn_pill("acquiring" if warm else "connecting", f"{'Acquiring' if warm else 'Connecting'} · {mode}")
+        status_var.set(
+            f"{'Warm start' if warm else 'Connecting'} · {mode} ({trigger_note}) · EMA α={alpha:.2f} · roll={use_roll} · {task_id}"
+        )
 
         def _worker() -> None:
             try:
                 run_capture(
-                    ip_address=address,
+                    ip_address=addr,
                     output_root=universal_root,
                     task_id=task_id,
                     stop_event=stop_event,
-                    average_window=int(avg_var.get()),
+                    average_window=average_window,
                     window_write_every=window_write_every,
-                    timing_callback=on_timing,
+                    ema_alpha=alpha,
+                    ema_fast_alpha=max(alpha, ema_fast_alpha),
+                    ema_jump_sigma=ema_jump_sigma,
+                    capture_mode=mode,
+                    roll_to_trough=use_roll,
                     frame_callback=on_frame,
+                    session_holder=session_holder,
+                    state_callback=lambda k, t: ui_events.put(("conn", (k, t))),
                 )
-                root.after(0, lambda: status_var.set(f"Completed · {universal_root}"))
+                ui_events.put(("status", f"Stopped (session warm for instant restart) · {display_root}"))
             except Exception as exc:
-                root.after(0, lambda e=exc: status_var.set(f"Error · {e}"))
+                _log_err("gui-worker", exc)
+                ui_events.put(("conn", ("error", "Error")))
+                ui_events.put(("status", f"Error · {type(exc).__name__}: {exc}"))
             finally:
-                root.after(0, lambda: start_btn.config(state=tk.NORMAL))
-                root.after(0, lambda: stop_btn.config(state=tk.DISABLED))
+                ui_events.put(("finished", None))
 
         worker_thread = threading.Thread(target=_worker, daemon=True)
         worker_thread.start()
 
-    def stop_capture() -> None:
-        stop_event.set()
-        status_var.set("Stopping after current cycle...")
-
     start_btn.config(command=start_capture)
-    stop_btn.config(command=stop_capture)
+    stop_btn.config(command=lambda: (stop_event.set(), status_var.set("Stopping after current cycle...")))
+    disconnect_btn.config(command=disconnect_moku)
 
-    def _smooth_series(
-        key: str, t_ms: np.ndarray, target_mv: np.ndarray, instant: bool = False
-    ) -> np.ndarray:
-        prev = smooth_buffers.get(key)
-        if instant or prev is None or prev[0].shape != t_ms.shape or prev[1].shape != target_mv.shape:
-            blended = target_mv.copy()
-        else:
-            blended = prev[1] + SMOOTH_TRANSITION_ALPHA * (target_mv - prev[1])
-        smooth_buffers[key] = (t_ms, blended)
-        return blended
-
-    def _render_payload(snap: Dict[str, Any], force_instant: bool = False) -> bool:
+    def _begin_transition(snap: Dict[str, Any], instant: bool = False) -> None:
         if not snap or snap.get("time_s") is None:
-            return False
-        t_ms = np.asarray(snap["time_s"], dtype=float) * 1000.0
-        t_a1_ms = (
-            np.asarray(snap["1f_avg_t"], dtype=float) * 1000.0
-            if snap.get("1f_avg_t") is not None
-            else t_ms
-        )
-        t_a2_ms = (
-            np.asarray(snap["2f_avg_t"], dtype=float) * 1000.0
-            if snap.get("2f_avg_t") is not None
-            else t_ms
-        )
-        t_r1_ms = (
-            np.asarray(snap["1f_raw_t"], dtype=float) * 1000.0
-            if snap.get("1f_raw_t") is not None
-            else t_ms
-        )
-        t_r2_ms = (
-            np.asarray(snap["2f_raw_t"], dtype=float) * 1000.0
-            if snap.get("2f_raw_t") is not None
-            else t_ms
-        )
-
-        raw_targets = {
-            "input": (t_ms, None if snap.get("input_v") is None else np.asarray(snap["input_v"], dtype=float) * 1000.0),
-            "1f_avg": (t_a1_ms, None if snap.get("1f_avg") is None else np.asarray(snap["1f_avg"], dtype=float) * 1000.0),
-            "1f_raw": (t_r1_ms, None if snap.get("1f_raw") is None else np.asarray(snap["1f_raw"], dtype=float) * 1000.0),
-            "2f_avg": (t_a2_ms, None if snap.get("2f_avg") is None else np.asarray(snap["2f_avg"], dtype=float) * 1000.0),
-            "2f_raw": (t_r2_ms, None if snap.get("2f_raw") is None else np.asarray(snap["2f_raw"], dtype=float) * 1000.0),
+            return
+        t_base_ms = np.asarray(snap["time_s"], dtype=float) * 1000.0
+        targets = {
+            "input": (t_base_ms + disp_offset_ms, None if snap.get("input_v") is None else np.asarray(snap["input_v"], dtype=float) * 1000.0),
+            "1f_avg": (np.asarray(snap.get("1f_avg_t", snap["time_s"]), dtype=float) * 1000.0 + disp_offset_ms, None if snap.get("1f_avg") is None else np.asarray(snap["1f_avg"], dtype=float) * 1000.0),
+            "1f_raw": (np.asarray(snap.get("1f_raw_t", snap["time_s"]), dtype=float) * 1000.0 + disp_offset_ms, None if snap.get("1f_raw") is None else np.asarray(snap["1f_raw"], dtype=float) * 1000.0),
+            "2f_avg": (np.asarray(snap.get("2f_avg_t", snap["time_s"]), dtype=float) * 1000.0 + disp_offset_ms, None if snap.get("2f_avg") is None else np.asarray(snap["2f_avg"], dtype=float) * 1000.0),
+            "2f_raw": (np.asarray(snap.get("2f_raw_t", snap["time_s"]), dtype=float) * 1000.0 + disp_offset_ms, None if snap.get("2f_raw") is None else np.asarray(snap["2f_raw"], dtype=float) * 1000.0),
         }
-        freqs = {
-            "1f": float(snap.get("1f_freq_hz", SINE_FREQUENCY_HZ)),
-            "2f": float(snap.get("2f_freq_hz", 2.0 * SINE_FREQUENCY_HZ)),
-        }
+        for k, (tk, yk) in targets.items():
+            if yk is not None and len(tk) != len(yk):
+                targets[k] = (np.linspace(tk[0] if len(tk) else 0.0, tk[-1] if len(tk) else CAPTURE_SPAN_MS, len(yk)), yk)
 
-        any_change = False
+        need_full = not blit_state["ready"] or blit_state["bg"] is None
+        if len(t_base_ms) >= 2:
+            new_bmin = float(t_base_ms[0] + disp_offset_ms)
+            new_bmax = float(t_base_ms[-1] + disp_offset_ms)
+            was_full = abs(zoom_state["xmin"] - active_bounds["xmin"]) < 0.05 and abs(zoom_state["xmax"] - active_bounds["xmax"]) < 0.05
+            if abs(new_bmin - active_bounds["xmin"]) > 1e-4 or abs(new_bmax - active_bounds["xmax"]) > 1e-4:
+                need_full = True
+            active_bounds["xmin"], active_bounds["xmax"] = new_bmin, new_bmax
+            if instant or was_full:
+                if abs(zoom_state["xmin"] - new_bmin) > 1e-4 or abs(zoom_state["xmax"] - new_bmax) > 1e-4:
+                    need_full = True
+                zoom_state["xmin"], zoom_state["xmax"] = new_bmin, new_bmax
+
+        starts: Dict[str, np.ndarray] = {}
+        new_targets: Dict[str, np.ndarray] = {}
+        t_arrays: Dict[str, np.ndarray] = {}
+        any_delta = False
+
         for key, p in panel_objs.items():
-            t_arr, target_mv = raw_targets[key]
-            ax = p["ax"]
-            if target_mv is not None and len(target_mv) == len(t_arr):
-                y_mv = _smooth_series(key, t_arr, target_mv, instant=force_instant)
-                p["line"].set_data(t_arr, y_mv)
-
-                ymin, ymax = float(np.min(y_mv)), float(np.max(y_mv))
-                pad = max(0.5, 0.12 * (ymax - ymin if ymax > ymin else 1.0))
-                ax.set_ylim(ymin - pad, ymax + pad)
-                ax.set_xlim(zoom_state["xmin"], zoom_state["xmax"])
-
-                peak_mv, t_peak_ms = _compute_peak_stats_mv(t_arr, y_mv)
-                if peak_mv is not None and t_peak_ms is not None:
-                    p["peak_pt"].set_data([t_peak_ms], [peak_mv])
-                    peak_str = f"{peak_mv:.2f} mV"
-                    t_peak_str = f"{t_peak_ms:.2f} ms"
+            t_arr, y_mv = targets[key]
+            if y_mv is not None and len(y_mv) == len(t_arr):
+                prev = smooth_buffers.get(key)
+                if instant or prev is None or prev[1].shape != y_mv.shape:
+                    y_start = y_mv.copy()
                 else:
-                    p["peak_pt"].set_data([], [])
-                    peak_str, t_peak_str = "-- mV", "-- ms"
+                    y_start = prev[1].copy()
+                    if float(np.max(np.abs(y_mv - y_start))) > 0.02:
+                        any_delta = True
+                starts[key] = y_start
+                new_targets[key] = y_mv
+                t_arrays[key] = t_arr
+                smooth_buffers[key] = (t_arr, y_start)
+                p["line"].set_data(t_arr, y_start)
 
-                freq_hz = freqs.get(p["harmonic"], p["default_freq"])
-                title_str = (
-                    f"{key.replace('_', ' ').upper()}  |  Peak: {peak_str}  |  "
-                    f"t_peak: {t_peak_str}  |  Freq: {_format_freq_label(freq_hz)}"
+                # Fit ylim comfortably around BOTH start and target so mid-glide frames
+                # only need fast blit() without expensive full axis redraws.
+                ymin = min(float(np.min(y_start)), float(np.min(y_mv)))
+                ymax = max(float(np.max(y_start)), float(np.max(y_mv)))
+                pad = max(0.5, 0.12 * (ymax - ymin if ymax > ymin else 1.0))
+                new_lo, new_hi = ymin - pad, ymax + pad
+                cur_lo, cur_hi = p["ax"].get_ylim()
+                if (
+                    instant
+                    or cur_lo > ymin
+                    or cur_hi < ymax
+                    or (cur_hi - cur_lo) > 1.8 * max(1.0, new_hi - new_lo)
+                ):
+                    p["ax"].set_ylim(new_lo, new_hi)
+                    need_full = True
+                p["ax"].set_xlim(zoom_state["xmin"], zoom_state["xmax"])
+
+                pk_disp, tpk_disp = _compute_peak_stats_mv(t_arr, y_start)
+                p["peak_pt"].set_data([tpk_disp] if tpk_disp is not None else [], [pk_disp] if pk_disp is not None else [])
+                # Title always reports exact true target telemetry (and avoids title redraw flicker).
+                pk, tpk = _compute_peak_stats_mv(t_arr, y_mv)
+                fhz = float(snap.get(f"{p['harmonic']}_freq_hz", p["default_freq"]))
+                lbl = "INPUT (CAL REF)" if (key == "input" and snap.get("capture_mode") == "dual") else key.replace("_", " ").upper()
+                title = (
+                    f"{lbl}  |  Peak: {pk:.2f} mV  |  t_peak: {tpk:.2f} ms  |  Freq: {_format_freq_label(fhz)}"
+                    if pk is not None else f"{lbl}  |  Peak: -- mV  |  t_peak: -- ms  |  Freq: {_format_freq_label(fhz)}"
                 )
-                if title_str != p["last_title"]:
-                    p["title"].set_text(title_str)
-                    p["last_title"] = title_str
-                any_change = True
-
+                if title != p["last_title"]:
+                    p["title"].set_text(title)
+                    p["last_title"] = title
+                    need_full = True
             if p["badge"] is not None:
-                window_cap = snap.get("avg_window", MAX_AVERAGE_FRAMES)
-                count = snap.get(f"{p['harmonic']}_frames", 0)
-                badge_str = f"Frames: {count}/{window_cap}"
+                h = p["harmonic"]
+                trig = bool(snap.get(f"{h}_ema_triggered", False))
+                badge_str = (
+                    f"FAST α={snap.get(f'{h}_ema_alpha', ema_alpha):.2f} | z={snap.get(f'{h}_max_z', 0.0):.1f} | n={snap.get(f'{h}_frames', 0)}"
+                    if trig else f"EMA α={snap.get(f'{h}_ema_alpha', ema_alpha):.2f} | n={snap.get(f'{h}_frames', 0)}"
+                )
                 if badge_str != p["last_badge"]:
                     p["badge"].set_text(badge_str)
+                    p["badge"].get_bbox_patch().set_edgecolor("#F43F5E" if trig else "#334155")
                     p["last_badge"] = badge_str
+                    need_full = True
 
-        cycle_badge_var.set(
-            f"Cycles: {snap.get('cycle', 0)}  |  "
-            f"Folders: {snap.get('kept_folders', 0)}/{MAX_SAVED_TIMESTAMP_FOLDERS}"
-        )
-        return any_change
+        cycle_badge_var.set(f"Cycles: {snap.get('cycle', 0)}  |  Saved: {snap.get('kept_folders', 0)}/{MAX_SAVED_TIMESTAMP_FOLDERS}")
+
+        if need_full:
+            _full_draw()
+        else:
+            _blit_draw()
+
+        if instant or not any_delta:
+            anim_state.update({"active": False, "starts": {}, "targets": {}, "t_arrays": {}})
+        else:
+            # Anchor start_ts AFTER _full_draw() so a 100+ ms title/ylim redraw
+            # never consumes the beginning of the eased glide animation.
+            anim_state.update({
+                "active": True,
+                "start_ts": time.perf_counter(),
+                "starts": starts,
+                "targets": new_targets,
+                "t_arrays": t_arrays,
+            })
+
+    def _step_transition(now: float) -> None:
+        if not anim_state["active"]:
+            return
+        u = min(1.0, max(0.0, (now - anim_state["start_ts"]) / SMOOTH_TRANSITION_DURATION_S))
+        # Ease-out cubic: zero pop on frame 1, silky deceleration into exact target.
+        eased = 1.0 - (1.0 - u) ** 3
+        for key, y_target in anim_state["targets"].items():
+            p = panel_objs[key]
+            y_start = anim_state["starts"][key]
+            t_arr = anim_state["t_arrays"][key]
+            y_plot = y_target.copy() if u >= 1.0 else (y_start + eased * (y_target - y_start))
+            smooth_buffers[key] = (t_arr, y_plot)
+            p["line"].set_data(t_arr, y_plot)
+            pk_disp, tpk_disp = _compute_peak_stats_mv(t_arr, y_plot)
+            p["peak_pt"].set_data([tpk_disp] if tpk_disp is not None else [], [pk_disp] if pk_disp is not None else [])
+        _blit_draw()
+        if u >= 1.0:
+            anim_state["active"] = False
+            anim_state["starts"] = {}
+            anim_state["targets"] = {}
+            anim_state["t_arrays"] = {}
 
     def poll_ui() -> None:
-        nonlocal payload_version, rendered_version, last_draw_ts
-        snap_timing = LATEST_TIMING_TRACKER.snapshot()
-        avg_timing_var.set(_format_avg_timing_label(snap_timing))
+        nonlocal rendered_version, last_draw_ts
+        while True:
+            try:
+                kind, val = ui_events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "status":
+                status_var.set(str(val))
+            elif kind == "conn":
+                _apply_conn_pill(val[0], val[1])
+            elif kind == "refresh_btns":
+                _refresh_disconnect_btn()
+            elif kind == "finished":
+                start_btn.config(state=tk.NORMAL)
+                stop_btn.config(state=tk.DISABLED)
+                _refresh_disconnect_btn()
 
+        if closing_deadline is not None and (
+            worker_thread is None or not worker_thread.is_alive() or time.perf_counter() >= closing_deadline
+        ):
+            session_holder.release()
+            root.destroy()
+            return
+
+        avg_timing_var.set(_format_avg_timing_label(LATEST_TIMING_TRACKER.snapshot()))
         with payload_lock:
-            snap = dict(latest_payload)
-            cur_ver = payload_version
-
-        if not snap:
-            cached = _load_latest_cached_payload(universal_root)
-            if cached:
-                with payload_lock:
-                    latest_payload.update(cached)
-                    payload_version += 1
-                    snap = dict(latest_payload)
-                    cur_ver = payload_version
-
-        is_new_frame = cur_ver != rendered_version
-        force_instant = snap.get("source") == "cached" and rendered_version == -1
-
-        needs_motion_glide = False
-        if snap and snap.get("time_s") is not None:
-            key_to_src = {
-                "input": "input_v",
-                "1f_avg": "1f_avg",
-                "1f_raw": "1f_raw",
-                "2f_avg": "2f_avg",
-                "2f_raw": "2f_raw",
-            }
-            for key, buf in smooth_buffers.items():
-                target = snap.get(key_to_src[key])
-                if target is not None:
-                    t_arr = np.asarray(target, dtype=float) * 1000.0
-                    if buf[1].shape == t_arr.shape and float(np.max(np.abs(buf[1] - t_arr))) > 0.05:
-                        needs_motion_glide = True
-                        break
-
+            snap, ver = dict(latest_payload), payload_version
         now = time.perf_counter()
-        if (is_new_frame or force_instant or needs_motion_glide) and (now - last_draw_ts) >= 0.028:
-            _render_payload(snap, force_instant=force_instant)
-            canvas.draw_idle()
+        if ver != rendered_version:
+            _begin_transition(snap, instant=(rendered_version == -1))
             last_draw_ts = now
-            rendered_version = cur_ver
-
+            rendered_version = ver
+        elif anim_state["active"] and (now - last_draw_ts) >= 0.015:
+            _step_transition(now)
+            last_draw_ts = now
         root.after(UI_TICK_MS, poll_ui)
 
     def on_close() -> None:
+        nonlocal closing_deadline
         stop_event.set()
         if worker_thread is not None and worker_thread.is_alive():
-            worker_thread.join(timeout=5.0)
-        root.destroy()
+            closing_deadline = time.perf_counter() + 6.0
+            status_var.set("Stopping acquisition & releasing Moku before closing...")
+        else:
+            session_holder.release()
+            root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
-    _render_payload(latest_payload, force_instant=True)
-    canvas.draw_idle()
+    _begin_transition(latest_payload, instant=True)
+    rendered_version = payload_version
     root.after(UI_TICK_MS, poll_ui)
     root.mainloop()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Lock-In GUI capture (universal lockin_only format only)."
-    )
+    parser = argparse.ArgumentParser(description="Optimized Lock-In GUI capture (lockin_only format).")
     parser.add_argument(
         "--ip-address",
         default=os.getenv("MOKU_IP", ""),
         help="Moku IP address (or set MOKU_IP environment variable)",
     )
-    parser.add_argument(
-        "--average-frames",
-        type=int,
-        default=MAX_AVERAGE_FRAMES,
-        help=f"Rolling average size (1-{MAX_AVERAGE_FRAMES}; default: {MAX_AVERAGE_FRAMES})",
-    )
-    parser.add_argument(
-        "--window-write-every",
-        type=int,
-        default=DEFAULT_WINDOW_WRITE_EVERY,
-        help=f"Flush raw_unaveraged_data CSVs every N cycles (default: {DEFAULT_WINDOW_WRITE_EVERY})",
-    )
+    parser.add_argument("--mode", choices=CAPTURE_MODES, default=DEFAULT_CAPTURE_MODE)
+    parser.add_argument("--ema-alpha", type=float, default=EMA_ALPHA)
+    parser.add_argument("--ema-fast-alpha", type=float, default=EMA_FAST_ALPHA)
+    parser.add_argument("--ema-jump-sigma", type=float, default=EMA_JUMP_SIGMA)
+    parser.add_argument("--display-offset-ms", type=float, default=DEFAULT_DISPLAY_OFFSET_MS, help="Visual-only x-axis offset in ms (default: 0.0)")
+    parser.add_argument("--average-frames", type=int, default=MAX_AVERAGE_FRAMES)
+    parser.add_argument("--window-write-every", type=int, default=DEFAULT_WINDOW_WRITE_EVERY)
+    parser.add_argument("--no-roll", action="store_true", help="Disable circular trough roll alignment")
     parser.add_argument(
         "--output-root",
         type=Path,
         default=Path(__file__).resolve().parent / "work results" / "lockin_only",
-        help="Root directory normalized to lockin_only",
     )
     args = parser.parse_args(argv)
     if not 1 <= args.average_frames <= MAX_AVERAGE_FRAMES:
         parser.error(f"--average-frames must be between 1 and {MAX_AVERAGE_FRAMES}.")
     if args.window_write_every < 1:
         parser.error("--window-write-every must be at least 1.")
-
+    if not 0.0 < args.ema_alpha <= 1.0:
+        parser.error("--ema-alpha must be in (0, 1].")
+    if not args.ema_alpha <= args.ema_fast_alpha <= 1.0:
+        parser.error("--ema-fast-alpha must be in [--ema-alpha, 1].")
+    if args.ema_jump_sigma <= 0.0:
+        parser.error("--ema-jump-sigma must be > 0.")
     launch_gui(
         ip_address=args.ip_address,
         average_window=args.average_frames,
         output_root=args.output_root,
         window_write_every=args.window_write_every,
+        ema_alpha=args.ema_alpha,
+        ema_fast_alpha=args.ema_fast_alpha,
+        ema_jump_sigma=args.ema_jump_sigma,
+        capture_mode=args.mode,
+        roll_to_trough=not args.no_roll,
+        display_offset_ms=args.display_offset_ms,
     )
     return 0
 

@@ -4,7 +4,9 @@ import argparse
 import csv
 import json
 import os
+import queue
 import shutil
+import sys
 import threading
 import time
 from collections import deque
@@ -82,6 +84,16 @@ def universal_lockin_only_root(output_root: Path) -> Path:
     return resolved / "lockin_only"
 
 
+def _display_root_label(output_root: Path) -> str:
+    """Return a concise relative path label without leaking local directory prefixes."""
+    try:
+        project_root = Path(__file__).resolve().parent
+        rel = output_root.resolve().relative_to(project_root)
+        return str(rel).replace("\\", "/")
+    except ValueError:
+        return output_root.name or "lockin_only"
+
+
 def _format_avg_timing_label(snap: Dict[str, Any]) -> str:
     def _ms(key: str) -> str:
         val = snap.get(key)
@@ -136,15 +148,22 @@ class AcquisitionTimingTracker:
             self._latest_cycle = 0
             self._latest_frame_seconds = None
 
-    def record(self, harmonic: str, duration_seconds: float, cycle_id: int = 0) -> None:
+    def record(
+        self,
+        harmonic: str,
+        duration_seconds: float,
+        cycle_id: int = 0,
+        update_latest: bool = True,
+    ) -> None:
         with self._lock:
             key = harmonic if harmonic in self._sums else "input"
             self._sums[key] += duration_seconds
             self._counts[key] += 1
             self._latest_seconds[key] = duration_seconds
-            self._latest_harmonic = harmonic
-            self._latest_cycle = cycle_id
-            self._latest_frame_seconds = duration_seconds
+            if update_latest:
+                self._latest_harmonic = harmonic
+                self._latest_cycle = cycle_id
+                self._latest_frame_seconds = duration_seconds
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
@@ -172,18 +191,22 @@ LATEST_TIMING_TRACKER = AcquisitionTimingTracker()
 
 
 class TimingLog:
+    FLUSH_EVERY = 20
+
     def __init__(self, path: Path, task_id: str) -> None:
         self.path = path
         self.task_id = task_id
         self.started_at = datetime.now().astimezone()
         self._started = time.perf_counter()
+        self._lock = threading.Lock()
+        self._pending_rows = 0
         write_header = not path.exists() or path.stat().st_size == 0
         self._file = path.open("a", newline="", encoding="utf-8")
         self._writer = csv.writer(self._file)
         if write_header:
             self._writer.writerow(TIMING_FIELDS)
         self._file.flush()
-        self.record("timing_log_ready", 0.0, details=str(path))
+        self.record("timing_log_ready", 0.0, details=_display_root_label(path))
 
     @property
     def elapsed_seconds(self) -> float:
@@ -198,30 +221,36 @@ class TimingLog:
         status: str = "ok",
         details: str = "",
     ) -> None:
-        if self._file.closed:
-            raise RuntimeError("Cannot write to a closed timing log.")
-        self._writer.writerow(
-            [
-                self.task_id,
-                self.started_at.isoformat(timespec="microseconds"),
-                datetime.now().astimezone().isoformat(timespec="microseconds"),
-                f"{self.elapsed_seconds:.9f}",
-                stage,
-                f"{duration_seconds:.9f}",
-                harmonic,
-                frame_id,
-                status,
-                details,
-            ]
-        )
-        self._file.flush()
+        with self._lock:
+            if self._file.closed:
+                raise RuntimeError("Cannot write to a closed timing log.")
+            self._writer.writerow(
+                [
+                    self.task_id,
+                    self.started_at.isoformat(timespec="microseconds"),
+                    datetime.now().astimezone().isoformat(timespec="microseconds"),
+                    f"{self.elapsed_seconds:.9f}",
+                    stage,
+                    f"{duration_seconds:.9f}",
+                    harmonic,
+                    frame_id,
+                    status,
+                    details,
+                ]
+            )
+            self._pending_rows += 1
+            if status != "ok" or self._pending_rows >= self.FLUSH_EVERY:
+                self._file.flush()
+                self._pending_rows = 0
 
     def finish(self, status: str, details: str = "") -> float:
         total_s = self.elapsed_seconds
         self.record("task_total", total_s, status=status, details=details)
-        self._file.flush()
-        os.fsync(self._file.fileno())
-        self._file.close()
+        with self._lock:
+            self._file.flush()
+            os.fsync(self._file.fileno())
+            self._file.close()
+            self._pending_rows = 0
         return total_s
 
 
@@ -326,21 +355,25 @@ def _read_single_frame_csv(
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[int]]:
     if not path.exists() or path.stat().st_size == 0:
         return None, None, None
-    ts: List[float] = []
-    vs: List[float] = []
+    samples: List[Tuple[int, float, float]] = []
     frame_id: Optional[int] = None
     with path.open("r", newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             try:
                 if frame_id is None and row.get("frame_id"):
                     frame_id = int(float(row["frame_id"]))
-                ts.append(float(row["time_s"]))
-                vs.append(float(row["voltage_v"]))
+                s_idx = int(row.get("sample_index", len(samples)))
+                samples.append((s_idx, float(row["time_s"]), float(row["voltage_v"])))
             except (KeyError, TypeError, ValueError):
                 continue
-    if not ts:
+    if not samples:
         return None, None, frame_id
-    return np.asarray(ts, dtype=float), np.asarray(vs, dtype=float), frame_id
+    samples.sort(key=lambda s: s[0])
+    return (
+        np.asarray([s[1] for s in samples], dtype=float),
+        np.asarray([s[2] for s in samples], dtype=float),
+        frame_id,
+    )
 
 
 def _load_latest_cached_payload(output_root: Path) -> Optional[Dict[str, Any]]:
@@ -584,27 +617,24 @@ def run_capture(
             timing_log,
             "connect_lockin",
             lambda: LockInAmp(ip_address, force_connect=True),
-            details=f"ip={ip_address}; standalone Lock-In",
+            details="standalone Lock-In",
         )
         _configure_lockin(lockin, timing_log)
 
         calibration_started = time.perf_counter()
         calibration_data = lockin.get_data(wait_reacquire=True, timeout=60)
         calibration_duration = time.perf_counter() - calibration_started
-        LATEST_TIMING_TRACKER.record("input", calibration_duration, cycle_id=cycle_count)
-        if timing_callback is not None:
-            timing_callback(LATEST_TIMING_TRACKER.snapshot())
         timing_log.record(
             "trigger_calibration_acquisition",
             calibration_duration,
-            harmonic="input",
+            harmonic="calibration",
             details="calibration frame is not saved",
         )
         _, calibration_input, _ = _timed(
             timing_log,
             "validate_trigger_calibration",
             lambda: _validate_monitor_frame(calibration_data),
-            harmonic="input",
+            harmonic="calibration",
         )
         peak_v = float(np.max(calibration_input))
         if not -5.0 <= peak_v <= 5.0:
@@ -637,7 +667,9 @@ def run_capture(
                 str, Tuple[float, float, str, np.ndarray, np.ndarray, np.ndarray]
             ] = {}
 
-            for harmonic, frequency_hz in HARMONICS:
+            # Ping-pong order cuts LO switches and settling discards from 2/cycle to 1/cycle.
+            cycle_harmonics = HARMONICS if session_cycles % 2 == 0 else tuple(reversed(HARMONICS))
+            for harmonic, frequency_hz in cycle_harmonics:
                 if stop_event.is_set():
                     break
                 if frequency_hz != current_frequency_hz:
@@ -673,11 +705,6 @@ def run_capture(
                     )
                     raise
                 acquisition_seconds = time.perf_counter() - acquisition_started
-                LATEST_TIMING_TRACKER.record(
-                    harmonic, acquisition_seconds, cycle_id=cycle_count + 1
-                )
-                if timing_callback is not None:
-                    timing_callback(LATEST_TIMING_TRACKER.snapshot())
                 captured_at = datetime.now().astimezone().isoformat(
                     timespec="microseconds"
                 )
@@ -688,6 +715,19 @@ def run_capture(
                     harmonic=harmonic,
                     frame_id=cycle_count + 1,
                 )
+                # Record timing only after frame validation succeeds.
+                LATEST_TIMING_TRACKER.record(
+                    harmonic, acquisition_seconds, cycle_id=cycle_count + 1
+                )
+                if harmonic == "1f":
+                    LATEST_TIMING_TRACKER.record(
+                        "input",
+                        acquisition_seconds,
+                        cycle_id=cycle_count + 1,
+                        update_latest=False,
+                    )
+                if timing_callback is not None:
+                    timing_callback(LATEST_TIMING_TRACKER.snapshot())
                 timing_log.record(
                     "raw_frame_acquisition",
                     acquisition_seconds,
@@ -754,7 +794,6 @@ def run_capture(
                 in_values,
                 _in_main_v,
             ) = cycle_results["1f"]
-            LATEST_TIMING_TRACKER.record("input", in_acq_s, cycle_id=cycle_count)
             input_path = timestamp_dir / "input.csv"
             _timed(
                 timing_log,
@@ -821,7 +860,7 @@ def run_capture(
                         f"Failed to release Lock-In ownership: "
                         f"{type(exc).__name__}: {exc}"
                     )
-        final_details = result_details or f"valid_cycles={cycle_count}"
+        final_details = result_details or f"valid_cycles={session_cycles}"
         total_elapsed_s = timing_log.finish(result_status, final_details)
         try:
             _write_timing_reports(
@@ -833,8 +872,11 @@ def run_capture(
                 total_elapsed_s=total_elapsed_s,
                 details=final_details,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            print(
+                f"[timing] failed to write timing summary: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
     if result_status == "failed":
         raise RuntimeError(result_details)
 
@@ -849,10 +891,12 @@ def launch_gui(
     from matplotlib.figure import Figure
 
     universal_root = universal_lockin_only_root(output_root)
+    display_root = _display_root_label(universal_root)
 
     root = tk.Tk()
     root.title("Moku Lock-In Capture · lockin_only (Unaveraged)")
     root.geometry("1280x820")
+    root.minsize(1060, 640)
     root.configure(bg="#0B1120")
 
     style = ttk.Style(root)
@@ -877,11 +921,14 @@ def launch_gui(
 
     stop_event = threading.Event()
     worker_thread: Optional[threading.Thread] = None
+    ui_events: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+    closing_deadline: Optional[float] = None
     latest_payload: Dict[str, Any] = _load_latest_cached_payload(universal_root) or {}
     payload_lock = threading.Lock()
     payload_version = 0
     rendered_version = -1
 
+    active_bounds = {"xmin": 0.0, "xmax": CAPTURE_SPAN_MS}
     zoom_state = {"xmin": 0.0, "xmax": CAPTURE_SPAN_MS}
     drag_state: Dict[str, Any] = {
         "active": False,
@@ -944,9 +991,9 @@ def launch_gui(
     avg_timing_banner.pack(side=tk.RIGHT)
 
     status_init = (
-        f"Showing cached unaveraged data ({latest_payload.get('folder')}) · Hold & drag to pan · {universal_root}"
+        f"Showing cached unaveraged data ({latest_payload.get('folder')}) · Hold & drag to pan · {display_root}"
         if latest_payload
-        else f"Ready (unaveraged folders only) · Hold & drag to pan · {universal_root}"
+        else f"Ready (unaveraged folders only) · Hold & drag to pan · {display_root}"
     )
     status_var = tk.StringVar(value=status_init)
     tk.Label(
@@ -1031,8 +1078,10 @@ def launch_gui(
             canvas_widget.configure(cursor="hand2")
 
     def _set_axes_xlim(new_xmin: float, new_xmax: float) -> None:
-        span = max(0.5, min(CAPTURE_SPAN_MS, new_xmax - new_xmin))
-        clamped_min = max(0.0, min(new_xmin, CAPTURE_SPAN_MS - span))
+        bmin, bmax = active_bounds["xmin"], active_bounds["xmax"]
+        max_span = max(0.5, bmax - bmin)
+        span = max(0.5, min(max_span, new_xmax - new_xmin))
+        clamped_min = max(bmin, min(new_xmin, bmax - span))
         clamped_max = clamped_min + span
         zoom_state["xmin"] = clamped_min
         zoom_state["xmax"] = clamped_max
@@ -1041,14 +1090,15 @@ def launch_gui(
 
     def _apply_zoom(factor: float, center_ms: Optional[float] = None) -> None:
         cur_xmin, cur_xmax = zoom_state["xmin"], zoom_state["xmax"]
-        span = max(0.5, min(CAPTURE_SPAN_MS, (cur_xmax - cur_xmin) * factor))
+        max_span = max(0.5, active_bounds["xmax"] - active_bounds["xmin"])
+        span = max(0.5, min(max_span, (cur_xmax - cur_xmin) * factor))
         if center_ms is None:
             center_ms = 0.5 * (cur_xmin + cur_xmax)
         _set_axes_xlim(center_ms - 0.5 * span, center_ms + 0.5 * span)
         canvas.draw_idle()
 
     def _reset_zoom() -> None:
-        _set_axes_xlim(0.0, CAPTURE_SPAN_MS)
+        _set_axes_xlim(active_bounds["xmin"], active_bounds["xmax"])
         canvas.draw_idle()
 
     def _on_press(event) -> None:
@@ -1070,7 +1120,8 @@ def launch_gui(
             return
         delta = float(event.xdata) - drag_state["anchor_x"]
         span = drag_state["anchor_xmax"] - drag_state["anchor_xmin"]
-        new_xmin = max(0.0, min(drag_state["anchor_xmin"] - delta, CAPTURE_SPAN_MS - span))
+        bmin, bmax = active_bounds["xmin"], active_bounds["xmax"]
+        new_xmin = max(bmin, min(drag_state["anchor_xmin"] - delta, bmax - span))
         if abs(new_xmin - zoom_state["xmin"]) < 1e-4:
             return
         _set_axes_xlim(new_xmin, new_xmin + span)
@@ -1116,10 +1167,6 @@ def launch_gui(
     zoom_out_btn.config(command=lambda: _apply_zoom(1.4))
     reset_zoom_btn.config(command=_reset_zoom)
 
-    def on_timing(snap: Dict[str, Any]) -> None:
-        text = _format_avg_timing_label(snap)
-        root.after(0, lambda t=text: avg_timing_var.set(t))
-
     def on_frame(data: Dict[str, Any]) -> None:
         nonlocal payload_version
         with payload_lock:
@@ -1139,7 +1186,7 @@ def launch_gui(
         start_btn.config(state=tk.DISABLED)
         stop_btn.config(state=tk.NORMAL)
         task_id = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S_%f")
-        status_var.set(f"Capturing unaveraged ({task_id}) · {universal_root}")
+        status_var.set(f"Capturing unaveraged ({task_id}) · {display_root}")
 
         def _worker() -> None:
             try:
@@ -1148,15 +1195,13 @@ def launch_gui(
                     output_root=universal_root,
                     task_id=task_id,
                     stop_event=stop_event,
-                    timing_callback=on_timing,
                     frame_callback=on_frame,
                 )
-                root.after(0, lambda: status_var.set(f"Completed · {universal_root}"))
+                ui_events.put(("status", f"Completed · {display_root}"))
             except Exception as exc:
-                root.after(0, lambda e=exc: status_var.set(f"Error · {e}"))
+                ui_events.put(("status", f"Error · {exc}"))
             finally:
-                root.after(0, lambda: start_btn.config(state=tk.NORMAL))
-                root.after(0, lambda: stop_btn.config(state=tk.DISABLED))
+                ui_events.put(("finished", None))
 
         worker_thread = threading.Thread(target=_worker, daemon=True)
         worker_thread.start()
@@ -1204,6 +1249,23 @@ def launch_gui(
             "2f": float(snap.get("2f_freq_hz", 2.0 * SINE_FREQUENCY_HZ)),
         }
 
+        if len(t_ms) >= 2:
+            new_bmin, new_bmax = float(t_ms[0]), float(t_ms[-1])
+            bounds_changed = (
+                abs(new_bmin - active_bounds["xmin"]) > 0.05
+                or abs(new_bmax - active_bounds["xmax"]) > 0.05
+            )
+            if bounds_changed:
+                was_full = (
+                    abs(zoom_state["xmin"] - active_bounds["xmin"]) < 0.05
+                    and abs(zoom_state["xmax"] - active_bounds["xmax"]) < 0.05
+                )
+                active_bounds["xmin"] = new_bmin
+                active_bounds["xmax"] = new_bmax
+                if force_instant or was_full:
+                    zoom_state["xmin"] = new_bmin
+                    zoom_state["xmax"] = new_bmax
+
         any_change = False
         for key, p in panel_objs.items():
             t_arr, target_mv = raw_targets[key]
@@ -1217,7 +1279,8 @@ def launch_gui(
                 ax.set_ylim(ymin - pad, ymax + pad)
                 ax.set_xlim(zoom_state["xmin"], zoom_state["xmax"])
 
-                peak_mv, t_peak_ms = _compute_peak_stats_mv(t_arr, y_mv)
+                # Compute peak telemetry from the actual acquired trace, not the smoothed glide.
+                peak_mv, t_peak_ms = _compute_peak_stats_mv(t_arr, target_mv)
                 if peak_mv is not None and t_peak_ms is not None:
                     p["peak_pt"].set_data([t_peak_ms], [peak_mv])
                     peak_str = f"{peak_mv:.2f} mV"
@@ -1244,21 +1307,31 @@ def launch_gui(
 
     def poll_ui() -> None:
         nonlocal payload_version, rendered_version, last_draw_ts
+        while True:
+            try:
+                kind, value = ui_events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "status":
+                status_var.set(str(value))
+            elif kind == "finished":
+                start_btn.config(state=tk.NORMAL)
+                stop_btn.config(state=tk.DISABLED)
+
+        if closing_deadline is not None and (
+            worker_thread is None
+            or not worker_thread.is_alive()
+            or time.perf_counter() >= closing_deadline
+        ):
+            root.destroy()
+            return
+
         snap_timing = LATEST_TIMING_TRACKER.snapshot()
         avg_timing_var.set(_format_avg_timing_label(snap_timing))
 
         with payload_lock:
             snap = dict(latest_payload)
             cur_ver = payload_version
-
-        if not snap:
-            cached = _load_latest_cached_payload(universal_root)
-            if cached:
-                with payload_lock:
-                    latest_payload.update(cached)
-                    payload_version += 1
-                    snap = dict(latest_payload)
-                    cur_ver = payload_version
 
         is_new_frame = cur_ver != rendered_version
         force_instant = snap.get("source") == "cached" and rendered_version == -1
@@ -1288,10 +1361,13 @@ def launch_gui(
         root.after(UI_TICK_MS, poll_ui)
 
     def on_close() -> None:
+        nonlocal closing_deadline
         stop_event.set()
         if worker_thread is not None and worker_thread.is_alive():
-            worker_thread.join(timeout=5.0)
-        root.destroy()
+            closing_deadline = time.perf_counter() + 6.0
+            status_var.set("Stopping acquisition before closing...")
+        else:
+            root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
     _render_payload(latest_payload, force_instant=True)

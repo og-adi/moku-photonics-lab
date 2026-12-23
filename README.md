@@ -1,6 +1,6 @@
-# Moku:Go Lock-In Harmonic Acquisition
+# <img src="assets/photodetector_icon.png" width="34" align="absmiddle" alt="Photodetector Icon"/> Photonics Lab · Photodetector
 
-Python acquisition and live visualization suite for **Liquid Instruments Moku:Go**. It connects to a standalone `LockInAmp`, measures an **external waveform generator connected to Input 1**, demodulates **Polar R** serially at **1f (8 kHz)** and **2f (16 kHz)**, renders live dark-themed Tkinter/Matplotlib plots in millivolts (`mV`), and logs timestamped CSV datasets with per-stage timing telemetry.
+Real-time **Moku:Go Lock-In Amplifier (`1f` / `2f`)** acquisition and visualization suite for photodetector spectroscopy. It reads an **external waveform generator on Input 1**, demodulates **Polar `R`** at **1f (`8 kHz`)** and **2f (`16 kHz`)** in either **peak-triggered `single` mode** or **fast 2-slot Multi-Instrument `dual` mode**, aligns traces via raw trough rolling + FFT circular cross-correlation, filters noise with **Adaptive EMA**, animates traces smoothly at **~13 ms/frame** via Matplotlib blitting, and logs timestamped CSV datasets with per-stage timing telemetry.
 
 > **New to this project?** Start with [Quick Start](#quick-start-windows) below, then follow the complete step-by-step [USER_GUIDE.md](USER_GUIDE.md).
 
@@ -10,100 +10,182 @@ Python acquisition and live visualization suite for **Liquid Instruments Moku:Go
 
 ```text
 moku-photonics-lab/
-├── final_gui_and_acquisition_avg.py  # Primary GUI: rolling average (1–100) + raw + 100-frame dumps
+├── final_gui_and_acquisition_avg.py  # Primary GUI: Photonics Lab · Photodetector (single/dual + Adaptive EMA)
 ├── unavg.py                          # Lightweight GUI: unaveraged single frames per folder only
 ├── requirements.txt                  # Core runtime dependencies
 ├── requirements-dev.txt              # Runtime + pytest testing dependencies
 ├── pyproject.toml                    # Package metadata & pytest configuration
-├── .gitignore                        # Ignores venvs, caches, temp writes, Office lock files
-├── README.md                         # Project overview, flowcharts, and quick start (this file)
+├── .gitignore                        # Ignores venvs, caches, temp writes, raw lab data & reports
+├── README.md                         # Overview, flowcharts, benchmarks, and test guide (this file)
 ├── USER_GUIDE.md                     # Detailed operator manual & troubleshooting guide
-├── assets/                           # Flowchart, redacted GUI screenshot & Lock-In diagrams
-│   ├── acquisition_flowchart.png
-│   ├── GUI.png
-│   ├── Lock-in_1f.png
-│   ├── Lock-In_1f_Unaveraged.png
-│   └── Lock-In_2f.png
+├── assets/                           # Icon, GUI screenshots, flowcharts, graphs & EMA demo videos
+│   ├── photodetector_icon.png        # App emblem (256×256 PNG)
+│   ├── photodetector_icon.ico        # Multi-resolution Windows icon (16–256 px)
+│   ├── GUI_updated.png               # Current Photonics Lab · Photodetector GUI (IP redacted)
+│   ├── updated_gui.mp4               # Live recording of the updated GUI & smooth transitions
+│   ├── GUI.png                       # Previous GUI screenshot (retained for reference)
+│   ├── acquisition_flowchart.png     # Updated dual-mode acquisition & rendering pipeline flowchart
+│   ├── single_vs_dual_timing.png     # Real Moku:Go single vs. dual timing comparison chart
+│   ├── adaptive_ema_demo.png         # Adaptive EMA step-response & peak-tracking comparison
+│   ├── comparative_ema_test.mp4      # EMA vs. SMA comparative animation clip
+│   ├── ema_test_with_adc_gaussian_noise.mp4  # EMA response with 10-bit ADC + Gaussian noise
+│   ├── Lock-in_1f.png                # 1f Lock-In hardware block diagram
+│   ├── Lock-In_1f_Unaveraged.png     # 1f unaveraged hardware block diagram
+│   └── Lock-In_2f.png                # 2f Lock-In hardware block diagram
+├── tests/                            # Automated offline pytest suite + manual dual-MIM probe
+│   ├── test_adaptive_ema.py          # AdaptiveEMATraceAverage (noise, jumps, ADC floor, validation)
+│   ├── test_alignment_and_trigger.py # Trough roll, FFT xcorr alignment & near-peak trigger
+│   ├── test_session_and_modes.py     # Warm session reuse, single vs. dual modes & error release
+│   ├── test_storage_and_timing.py    # Async writer, tail-only reader, pruning & timing telemetry
+│   ├── test_active_guis.py           # End-to-end integration tests for active GUIs
+│   ├── test_lockin_harmonics_gui.py  # Legacy harmonics GUI tests
+│   ├── test_lockin_only_capture.py   # Legacy capture tests
+│   └── test_dual_lockin.py           # Manual live-hardware 2-slot MIM probe (CLI)
 ├── Test/                             # Hardware smoke tests (requires live Moku:Go)
 │   ├── moku_go_tester.py
 │   └── moku_run.py
-├── tests/                            # Automated offline unit tests (pytest)
-│   ├── test_active_guis.py
-│   ├── test_lockin_harmonics_gui.py
-│   └── test_lockin_only_capture.py
-├── legacy/                           # Retained historical & compatibility scripts
+├── legacy/                           # Retained historical & prototype scripts
 │   ├── README.md
+│   ├── adaptive_EMA_test.py          # Interactive EMA vs. SMA prototype sandbox
 │   ├── lockin_harmonics_gui.py
 │   ├── lockin_only_capture.py
 │   ├── lockin_capture_run.py
 │   ├── sin_plus_ramp_gen.py
 │   └── sin_plus_ramp_run.py
-└── work results/                     # Outputs, lab notes, and sweep plots
-    ├── README.md
-    ├── lockin_only/                  # Active CSV & timing output directory (auto-pruned to 100 folders)
-    ├── reports/                      # Dated Word lab reports (Dec 15–18, 2026)
-    ├── sweep_plots/                  # Ramp-frequency sweep PNG captures (1 Hz – 100 Hz)
-    ├── lock-in-out.csv               # Historical single-output Lock-In log
-    └── sin_plus_ramp_capture.csv     # Historical MIM oscilloscope capture CSV
+└── work results/                     # Local runtime outputs (gitignored raw CSVs & reports)
+    └── README.md
 ```
+
+---
+
+## Visual Walkthrough
+
+### Current GUI — Photonics Lab · Photodetector (`final_gui_and_acquisition_avg.py`)
+
+Features the custom photodiode icon, branded header with live **connection status pill** (`○ Disconnected` / `◌ Connecting` / `● Connected (warm)` / `● Acquiring`), framed control bar (`Moku IP`, `Mode`, `EMA α`, `Roll to Trough`, `Start`, `Stop`, `Disconnect`, zoom/reset), live `ACQUISITION TIMING` card, millivolt (`mV`) scaling, smooth **0.28 s ease-out cubic blit transitions (`~13.3 ms/frame`)**, gliding red peak markers, and jump-detection badges (`FAST α=0.85 | z=...`).
+
+![Photonics Lab · Photodetector Updated GUI](assets/GUI_updated.png)
+
+> Live screen recording showing smooth blitted transitions & real-time acquisition: [assets/updated_gui.mp4](assets/updated_gui.mp4).
+
+### Real Moku:Go Single vs. Dual Timing Comparison
+
+Measured directly from live Moku:Go hardware runs on December 23, 2026 (`task_timing.csv`):
+
+![Single vs Dual Timing Comparison](assets/single_vs_dual_timing.png)
+
+### Adaptive EMA Change-Point Response
+
+Compares `AdaptiveEMATraceAverage` (`α=0.25` steady, `α=0.85` on `z > 4σ` jumps, calibrated to the 12-bit Moku:Go 10 Vpp ADC floor `σ ≈ 0.705 mV`) against a standard moving average on a sudden step shift and a single-frame glitch:
+
+![Adaptive EMA Demo](assets/adaptive_ema_demo.png)
+
+> Interactive animation recordings are also included in [assets/comparative_ema_test.mp4](assets/comparative_ema_test.mp4) and [assets/ema_test_with_adc_gaussian_noise.mp4](assets/ema_test_with_adc_gaussian_noise.mp4).
+
+### Lock-In Amplifier Hardware Block Diagrams
+
+| Configuration                              | Preview                                                    |
+| ------------------------------------------ | ---------------------------------------------------------- |
+| **8 kHz LO (1f), 800 Hz LPF**              | ![Lock-In 1f Block Diagram](assets/Lock-in_1f.png)         |
+| **8 kHz LO (1f), 800 Hz LPF (Unaveraged)** | ![Lock-In 1f Unaveraged](assets/Lock-In_1f_Unaveraged.png) |
+| **16 kHz LO (2f), 800 Hz LPF**             | ![Lock-In 2f Averaged](assets/Lock-In_2f.png)              |
 
 ---
 
 ## System & Acquisition Flowcharts
 
-### End-to-End Acquisition Pipeline Flowchart
+### End-to-End Pipeline Flowchart
 
-![Moku:Go Lock-In Acquisition Flowchart](assets/acquisition_flowchart.png)
+![Photonics Lab Acquisition Flowchart](assets/acquisition_flowchart.png)
 
 ### Interactive Architecture Diagram (Mermaid)
 
 ```mermaid
 flowchart LR
     EXT["External Waveform Generator"] -->|"BNC Cable"| IN1["Moku:Go Input 1"]
-    IN1 --> LIA["Standalone LockInAmp"]
-    LIA -->|"Monitor 1: Input1"| DATA["get_data - 1024 samples"]
-    LIA -->|"Monitor 2: Polar R"| DATA
-    DATA -->|"LAN or USB"| PC["Python Acquisition Thread"]
-    PC -->|"Frame + Timing"| GUI["Tkinter + Matplotlib GUI"]
-    PC -->|"Timestamped CSVs"| DISK["work results/lockin_only"]
+    IN1 --> SGL["Single: LockInAmp\n(Ping-Pong 8↔16 kHz)"]
+    IN1 --> DUAL["Dual: 2-Slot MIM\n(Slot1=1f, Slot2=2f)"]
+    SGL -->|"Ch1: Input1 · Ch2: Polar R"| DATA["get_data · 1024 pts"]
+    DUAL -->|"ProbeA: MainOutput (seq HTTP)"| DATA
+    DATA -->|"LAN or USB"| PC["Python Worker + Adaptive EMA\n+ FFT XCorr Align"]
+    PC -->|"Blit Animation (~13 ms/f)"| GUI["Photonics Lab · Photodetector GUI"]
+    PC -->|"Async Queue"| DISK["work results/lockin_only"]
 ```
 
 ### Interactive Pipeline Flow (Mermaid)
 
 ```mermaid
 flowchart TD
-    A["Launch GUI and Click Start Capture"] --> B["Reset Timing Tracker and Open task_timing.csv"]
-    B --> C["Connect LockInAmp and Configure Frontend, Filter, Polar R, Monitors"]
-    C --> D["Capture Unsaved Calibration Frame on Input 1"]
-    D --> E{"Input 1 peak in -5 V to +5 V?"}
-    E -->|"No"| ERR["Raise RuntimeError and Release Moku"]
-    E -->|"Yes"| F["Set Rising-Edge Trigger on ProbeA and Discard Settling Frame"]
-    F --> G["Acquire 1f at 8 kHz"]
-    G --> H["Switch LO to 16 kHz, Discard Settling Frame, Acquire 2f"]
-    H --> I["Validate Both 1024-Sample Frames and Create Timestamp Folder"]
-    I --> J{"Capture Mode?"}
-    J -->|"Averaged"| K["Save 1f_averaged, 2f_averaged, input.csv and Flush Raw Buffer"]
-    J -->|"Unaveraged"| L["Save 1f.csv, 2f.csv, input.csv"]
-    K --> M["Prune to Latest 100 Folders and Push Frame to GUI"]
-    L --> M
-    M -->|"Continue"| G
-    M -->|"Stop or Limit"| N["Flush Raw Windows and Release Lock-In Ownership"]
-    ERR --> O["Write timing_summary.csv and timing_summary.json"]
-    N --> O
+    subgraph SETUP["1. Setup & Warm Session"]
+        direction LR
+        A["Start Capture"] --> B["Reset Tracker & Sync Raw CSV"]
+        B --> C{"Warm Session\n(IP + Mode Match)?"}
+        C -->|"No"| D["Cold Connect (no_check_version)\n2-Frame Cal & Configure"]
+        C -->|"Yes"| E["Reuse Live Session (<0.5 s)"]
+        D --> F["single: Input1 Peak Trigger\ndual: Auto Trigger"]
+        E --> F
+    end
+
+    subgraph LOOP["2. Acquisition, Alignment & Adaptive EMA"]
+        direction TB
+        subgraph ACQ["Per-Cycle Processing"]
+            direction LR
+            G["Acquire 1f + 2f"] --> H["Validate 1024 pts"]
+            H --> I["Raw Trough Roll &\nFFT XCorr Lock"]
+            I --> J["Adaptive EMA\n(α=0.25 / 0.85)"]
+        end
+        J --> K["Eased Blit GUI\n(0.28s cubic, 13 ms/f)"]
+        J --> L["Async Disk Writer\n(1f/2f_avg + input.csv)"]
+    end
+
+    F --> G
+    L -->|"Next Cycle"| G
+
+    subgraph END["3. Stop, Storage & Telemetry"]
+        direction LR
+        M["Flush Raw Window &\nPrune (Latest 100)"] --> N["Write timing_summary\n(.csv + .json)"]
+        N --> O{"Stop or Error?"}
+        O -->|"Stop"| P["Keep Session Warm\n(Disconnect Releases)"]
+        O -->|"Error / Close"| Q["relinquish_ownership()"]
+    end
+
+    L -->|"Stop / Limit"| M
 ```
+
+---
+
+## Single vs. Dual Mode Comparison (Dec 23, 2026)
+
+| Metric | `single` (Default, `185258`) | `single` Opt (`190625`) | `dual` 2-Slot MIM (`185745`) |
+| --- | ---: | ---: | ---: |
+| **Completed cycles** | `233` | `304` *(live snapshot)* | `639` |
+| **Mean cycle time** | `1.162 s` | `1.178 s` | **`0.725 s` (1.60× faster)** |
+| **Median cycle time (p50)** | `1.160 s` | `1.176 s` | **`0.744 s` (−416 ms/cyc)** |
+| **Throughput** | `0.86 cyc/s` | `0.85 cyc/s` | **`1.38 cyc/s`** |
+| **LO switch + settle discard** | `~407 ms / cycle` | `~434 ms / cycle` | **`0 ms` (eliminated)** |
+| **Cold startup to first frame** | `13.31 s` | **`9.25 s` (−30.5%)** | `30.48 s` *(~`14.8 s` warm BS)* |
+| **Warm restart (GUI Stop → Start)** | — | **`< 0.5 s`** | **`< 0.5 s`** |
+| **Hardware trigger** | `Input1` near-peak `Normal` | `Input1` near-peak `Normal` | `Auto` on `MainOutput`* |
+| **Phase alignment** | Live `Input1` trough + ref lock | Live `Input1` trough + ref lock | Per-harmonic FFT xcorr lock |
+| **Input 1 trace** | Live every frame | Live every frame | Static calibration reference |
+
+*\*Moku:Go 2-slot MIM exposes only **1 monitor channel (`ProbeA`) per slot** and shares a single non-thread-safe HTTP connection. In `dual` mode, `ProbeA` is switched to `MainOutput` after `Input1` calibration, so keeping `trigger(mode="Auto")` prevents a 60 s timeout while FFT circular cross-correlation keeps `1f` and `2f` phase-aligned.*
+
+- **Pick `single`** when you need exact hardware `Input1` peak triggering and a live `Input1` trace every frame.
+- **Pick `dual`** when you want maximum throughput (**~1.6× faster**; breaks even after ~48 cycles even when switching from standalone to MIM).
 
 ---
 
 ## Quick Start (Windows)
 
 ### 1. Prerequisites
-- **Python 3.11+** (tested on Python `3.12.10`) with **Tkinter** enabled (included by default in the Windows Python installer).
-- **Liquid Instruments `mokucli`** installed and available on `PATH` (or set `$env:MOKU_CLI_PATH`).
-- **Moku:Go** powered on, connected to the PC, and reachable at its IP address (set via `$env:MOKU_IP` or entered in the GUI).
-- **External waveform generator** connected to **Moku:Go Input 1** (keep peak voltage within `-5 V` to `+5 V`).
+
+- **Python 3.11+** (tested on `3.12.10`) with **Tkinter** enabled.
+- **Liquid Instruments `mokucli`** on `PATH` (or set `$env:MOKU_CLI_PATH`).
+- **Moku:Go** powered on and reachable at its IP address (set via `$env:MOKU_IP` or entered in the GUI).
+- **External waveform generator** connected to **Moku:Go Input 1** (peak voltage within `-5 V` to `+5 V`).
 
 ### 2. Create Environment & Install Dependencies
-From the project root in **PowerShell**:
 
 ```powershell
 python -m venv .venv-moku
@@ -112,172 +194,117 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements-dev.txt
 ```
 
-### 3. Set Moku IP
-Set your device's IP address in the environment (or type it into the **Moku IP** field in the GUI):
+### 3. Set Moku IP & Run
 
 ```powershell
 $env:MOKU_IP = "<MOKU_IP>"
-```
-
-### 4. Run the Application
-
-**Option A — Primary Averaged GUI** (rolling average 1–100 + raw comparison + 100-frame dumps):
-```powershell
 python final_gui_and_acquisition_avg.py
 ```
-Optional flags:
+
+Common CLI options:
+
 ```powershell
-python final_gui_and_acquisition_avg.py --ip-address <MOKU_IP> --average-frames 25 --window-write-every 5
+# Start directly in fast 2-slot dual MIM mode
+python final_gui_and_acquisition_avg.py --mode dual
+
+# Custom Adaptive EMA tuning & visual x-axis offset
+python final_gui_and_acquisition_avg.py --ema-alpha 0.25 --ema-fast-alpha 0.85 --ema-jump-sigma 4.0 --display-offset-ms 0.0
+
+# Lightweight unaveraged folder-only GUI
+python unavg.py --ip-address <MOKU_IP>
+
+# Show all options
 python final_gui_and_acquisition_avg.py --help
 ```
 
-**Option B — Fast Unaveraged Folder-Only GUI** (single raw `1f`, `2f`, and `input` CSV per folder):
+---
+
+## Testing Individual Capabilities
+
+Run **all offline tests** at once:
+
 ```powershell
-python unavg.py
-```
-Optional flags:
-```powershell
-python unavg.py --ip-address <MOKU_IP> --output-root "work results\lockin_only"
-python unavg.py --help
+python -m pytest -v
 ```
 
-### 5. Run Tests
-**Offline unit tests (no hardware required):**
-```powershell
-python -m pytest
-```
+Or test **any individual capability** in isolation (no Moku hardware required):
 
-**Hardware smoke tests (requires connected Moku:Go; loopback cable for WaveGen→Scope check):**
+| Capability | Command | What It Verifies |
+| --- | --- | --- |
+| **Adaptive EMA** | `pytest tests/test_adaptive_ema.py -v` | 12-bit ADC noise floor, Gaussian suppression, `z > 4σ` jump acceleration, `min_frames_for_jump`, timebase reset, param validation |
+| **Alignment & Trigger** | `pytest tests/test_alignment_and_trigger.py -v` | Bias-free raw trough detection, circular rolling, FFT cross-correlation lag lock, near-peak `Normal` trigger clamping & fallback |
+| **Sessions & Modes** | `pytest tests/test_session_and_modes.py -v` | `MokuSessionHolder` warm reuse & error release, `single` ping-pong LO + `wait_reacquire=True`, `dual` MIM `Auto` trigger + zero LO switches |
+| **Storage & Timing** | `pytest tests/test_storage_and_timing.py -v` | Tail-only raw CSV reader & sorting, hydration, folder pruning, `_AsyncDiskWriter`, `TimingLog`, JSON/CSV report generation |
+| **Active GUI Integration** | `pytest tests/test_active_guis.py -v` | End-to-end runs of `final_gui_and_acquisition_avg.py` and `unavg.py`, cached payload handling & label formatting |
+| **Legacy Compatibility** | `pytest tests/test_lockin_harmonics_gui.py tests/test_lockin_only_capture.py -v` | Historical script regression coverage |
+
+**Live-hardware probes (requires connected Moku:Go + `$env:MOKU_IP`):**
+
 ```powershell
+# Standalone connectivity, WaveGen→Scope loopback & MIM check
 python -m Test.moku_run
+
+# 2-slot MIM dual LockInAmp direct probe
+python tests/test_dual_lockin.py --ip <MOKU_IP> --frames 5 --timeout 15
 ```
-
----
-
-## Which Script Should I Run?
-
-| Goal | Command |
-|---|---|
-| Standard live capture with rolling average (`1–100` frames) | `python final_gui_and_acquisition_avg.py` |
-| Lowest-overhead capture saving only raw single frames per cycle | `python unavg.py` |
-| Verify Moku:Go connectivity & hardware loopback | `python -m Test.moku_run` |
-| Run offline automated unit tests | `python -m pytest` |
-| Reproduce earlier historical experiments | See [legacy/README.md](legacy/README.md) |
-
----
-
-## Visual Walkthrough
-
-### Dark-Themed GUI (`final_gui_and_acquisition_avg.py`)
-Live view showing `Moku IP`, `Avg Window`, zoom/reset controls, dynamic timing banner, millivolt (`mV`) scaling, per-graph peak/timing/frequency headers, pointer-only peak markers, and side-by-side `1f`/`2f` averaged and raw traces.
-
-![Current Dark-Themed Lock-In GUI](assets/GUI.png)
-
-### Lock-In Amplifier Hardware Block Diagrams
-
-| Configuration | Preview |
-|---|---|
-| **8 kHz LO (1f), 800 Hz LPF** | ![Lock-In 1f Block Diagram](assets/Lock-in_1f.png) |
-| **8 kHz LO (1f), 800 Hz LPF (Unaveraged)** | ![Lock-In 1f Unaveraged](assets/Lock-In_1f_Unaveraged.png) |
-| **16 kHz LO (2f), 800 Hz LPF** | ![Lock-In 2f Averaged](assets/Lock-In_2f.png) |
 
 ---
 
 ## Default Lock-In Configuration
 
 | Setting | `final_gui_and_acquisition_avg.py` | `unavg.py` |
-|---|---|---|
+| --- | --- | --- |
 | Input frontend | Input 1, DC, `1 MOhm`, `14 dB` attenuation | Input 1, DC, `1 MOhm`, `14 dB` attenuation |
-| Monitors | Ch1: `Input1`, Ch2: `MainOutput` (Polar `R`) | Ch1: `Input1`, Ch2: `MainOutput` (Polar `R`) |
 | Polar range & main gain | `10Vpp`, `+3 dB` | `10Vpp`, `+3 dB` |
 | Internal LO references | `8 kHz` (`1f`), `16 kHz` (`2f`) | `8 kHz` (`1f`), `16 kHz` (`2f`) |
 | Low-pass filter | `800 Hz`, `18 dB/oct` | `800 Hz`, `18 dB/oct` |
-| Capture span (`CAPTURE_SPAN_S`) | `0.01 s` (`10 ms`) | `0.1 s` (`100 ms`) |
+| Capture span (`CAPTURE_SPAN_S`) | `0.1 s` (`100 ms`, 2 cycles @ 20 Hz ramp) | `0.1 s` (`100 ms`) |
 | Samples per frame | `1,024` (fixed by Moku `get_data()`) | `1,024` (fixed by Moku `get_data()`) |
-| Rolling-average window | `1–100` frames (default `100`) | None (single raw frame per cycle) |
+| Averaging method | Adaptive EMA (`α=0.25`, `fast_α=0.85`, `4σ`) | None (single raw frame per cycle) |
 | Retained folders | Latest `100` timestamp folders | Latest `100` timestamp folders |
-
-> **Sample count note:** Moku's `LockInAmp.get_data()` returns a fixed **1,024 samples** per frame; `set_timebase(0.0, CAPTURE_SPAN_S)` changes the time span, not the sample count.
+| GUI animation | `0.28 s` ease-out cubic, blitted (`~13.3 ms/f`) | Exponential smoothing (`α=0.32`, `33 ms` tick) |
 
 ---
 
 ## Output Directory Layout
 
-Both active scripts write under `work results\lockin_only\`:
+Both active scripts write under `work results\lockin_only\` (gitignored by default):
 
-**Averaged mode (`final_gui_and_acquisition_avg.py`):**
 ```text
 work results\lockin_only\
 ├── <YYYY-MM-DD_HH-MM-SS_ffffff>\
-│   ├── input.csv             # 1 unaveraged Input 1 frame (matched to 1f cycle)
-│   ├── 1f_averaged.csv       # Current rolling average for 1f
-│   └── 2f_averaged.csv       # Current rolling average for 2f
-├── raw_unaveraged_data\
-│   ├── 1f_100_frames.csv     # Latest raw 1f frames (up to 100; flushed every 10 cycles & stop)
-│   └── 2f_100_frames.csv     # Latest raw 2f frames (up to 100; flushed every 10 cycles & stop)
+│   ├── input.csv             # Input 1 frame (live in single mode; cal reference in dual mode)
+│   ├── 1f_averaged.csv       # Adaptive EMA output for 1f (1f.csv in unavg.py)
+│   └── 2f_averaged.csv       # Adaptive EMA output for 2f (2f.csv in unavg.py)
+├── raw_unaveraged_data\      # (avg GUI only) rolling latest 100 raw frames per harmonic
+│   ├── 1f_100_frames.csv
+│   └── 2f_100_frames.csv
 ├── task_timing.csv           # Per-stage timing events for every run
 ├── timing_summary.csv        # Appended per-task summary table
 └── timing_summary.json       # Latest task summary snapshot
 ```
 
-**Unaveraged folder-only mode (`unavg.py`):**
-```text
-work results\lockin_only\
-├── <YYYY-MM-DD_HH-MM-SS_ffffff>\
-│   ├── input.csv
-│   ├── 1f.csv
-│   └── 2f.csv
-├── task_timing.csv
-├── timing_summary.csv
-└── timing_summary.json
-```
-
-See [USER_GUIDE.md](USER_GUIDE.md#csv-output-schemas) for full column-by-column CSV schemas.
+See [USER_GUIDE.md](USER_GUIDE.md#csv-output-schemas) for full CSV schemas.
 
 ---
 
-## Key Improvements & Bug Fixes Applied
-- **Fixed timebase clamping bug:** `RollingTraceAverage` now detects mismatched timebase spans (e.g., cached `100 ms` frames loaded into a `10 ms` session) instead of silently clamping tail points with `np.interp`, and averaged plots now use their own `1f_avg_t` / `2f_avg_t` time axes.
-- **Per-run timing tracker reset:** `LATEST_TIMING_TRACKER.reset()` is now called at the start of every `run_capture()` in both active scripts so `timing_summary.csv` and `timing_summary.json` reflect that run alone.
-- **Input frame consistency:** `input.csv` now saves the same `1f` cycle's Input 1 trace shown on the live GUI (recording `lo_frequency_hz = 8000.0`).
-- **Cycle limit enforcement:** `max_valid_cycles` / `max_valid_frames` is now honored inside the acquisition loop in both active scripts.
-- **Cleaner UI polling:** `poll_ui()` skips redundant redraws/smoothing when idle.
-- **Clean project layout:** Historical scripts moved to `legacy/`, reports to `work results/reports/`, sweep plots to `work results/sweep_plots/`, and dead monkey-patch code removed.
+## Recent Optimizations & Key Fixes (Dec 23, 2026)
+
+- **Adaptive EMA engine:** Replaced static moving average with `AdaptiveEMATraceAverage` calibrated to Moku:Go's 12-bit 10 Vpp ADC floor (`σ ≈ 0.705 mV`), plus parameter validation and restart hydration from raw window CSVs.
+- **2-slot MIM `dual` mode + trigger fix:** Fixed the 1-monitor-channel crash and the 60 s `Normal`-trigger timeout on `MainOutput` (`Auto` trigger + sequential HTTP `get_data()` + per-harmonic FFT circular cross-correlation).
+- **Bias-free trough alignment:** Fixed a `+12`-sample boxcar smoothing shift in `_find_ramp_trough_index()` by refining the trough minimum directly on the raw ramp around the flyback drop.
+- **Faster Moku connection:** Added `no_check_version=True` (cold `single` startup reduced from `13.31 s` → **`9.25 s`**), reduced calibration from 5 → 2 frames (`4` full 20 Hz ramp periods), and added `MokuSessionHolder` warm session reuse (`< 0.5 s` Stop → Start restarts).
+- **Smooth blitted transitions:** Replaced stalling `160 ms` full TkAgg redraws with Matplotlib blitting (**`13.29 ms/frame`**, ~12× faster) and `0.28 s` ease-out cubic interpolation that glides both traces and peak markers.
+- **Photonics Lab · Photodetector UI:** Added custom photodiode `.png`/`.ico` app icon (window + Windows taskbar), branded header, live connection pill, framed toolbar, **Disconnect** button, and cohesive dark theme.
+- **Security & hygiene:** Removed hardcoded IP defaults and redacted IP text from `assets/GUI_updated.png`; raw lab data remains gitignored.
 
 ---
 
-## Recorded Throughput Benchmarks (December 18, 2026)
+## Development History
 
-### Averaged vs. Unaveraged (10 Hz ramp, 800 Hz LPF)
-
-| Metric | 100-Frame Avg (`200515`) | 1-Frame Avg (`201157`) | Unaveraged Folder-Only (`202056`) |
-|---|---:|---:|---:|
-| Completed cycles | 122 | 122 | 150 |
-| Avg `input` acquisition | 391.50 ms | 384.81 ms | 419.29 ms |
-| Avg `1f` acquisition | 386.13 ms | 381.25 ms | 402.64 ms |
-| Avg `2f` acquisition | 391.38 ms | 384.60 ms | 419.96 ms |
-| Amortized time / folder | 2.3249 s | 2.2178 s | 2.0472 s |
-| Effective rate | 0.4301 cyc/s | 0.4509 cyc/s | 0.4885 cyc/s |
-
-### Ramp Frequency & LPF Cutoff Sweep
-
-| Configuration | Cycles | Total (s) | Amortized (s/cycle) | Rate (cyc/s) | Avg `1f` (ms) | Avg `2f` (ms) |
-|---|---:|---:|---:|---:|---:|---:|
-| 10 Hz · LPF 800 Hz (100-avg) | 122 | 283.64 | 2.3249 | 0.4301 | 386.13 | 391.38 |
-| 50 Hz · LPF 800 Hz (100-avg) | 154 | 321.42 | 2.0872 | 0.4791 | 266.21 | 275.21 |
-| 100 Hz · LPF 1.7 kHz | 116 | 204.40 | 1.7620 | 0.5675 | 268.32 | 279.10 |
-| **100 Hz · LPF 800 Hz (fastest)** | **144** | **240.24** | **1.6683** | **0.5994** | **266.39** | **280.56** |
-
-> **Historical note:** Logs written before the Dec 22 fix accumulated `LATEST_TIMING_TRACKER` across multiple runs in the same GUI process. For pre-fix historical logs, derive per-run cycle counts directly from `task_timing.csv`.
-
----
-
-## Development History Summary
-- **Dec 15, 2026:** Initial Moku:Go connection, standalone scope, Multi-Instrument Mode, and BNC loopback verification (`work results/reports/15th Dec 2026.docx`).
-- **Dec 16, 2026:** 10 Hz ramp + 8 kHz sine composite AWG LUT and single-output Lock-In CSV logging (`work results/reports/16th Dec 2026.docx`).
-- **Dec 17, 2026:** Rolling averages, auto peak-based trigger calibration, GUI monitoring, and timing telemetry (`work results/reports/17th Dec 2026.docx`).
-- **Dec 18, 2026:** Consolidated dark-themed external-Input-1 GUIs (`final_gui_and_acquisition_avg.py`, `unavg.py`), mV plots, zoom/pan, unaveraged folder-only mode, and ramp/LPF sweeps (`work results/reports/18th Dec 2026.docx`).
-- **Dec 22, 2026:** Project reorganization (`legacy/`, `reports/`, `sweep_plots/`), `requirements.txt`, `pyproject.toml`, `USER_GUIDE.md`, Mermaid flowcharts, timebase/timing bug fixes, and active-GUI unit tests.
-
-## Recommended Next Optimization
-A single standalone `LockInAmp` must switch its internal LO frequency serially between `1f` and `2f` (discarding settling frames each switch). The highest-impact remaining software speedup is moving CSV writes, rolling-average updates, and folder pruning to a single background writer thread fed by a bounded `queue.Queue`.
+- **Dec 15, 2026:** Initial Moku:Go connection, scope, Multi-Instrument Mode, and loopback verification.
+- **Dec 16, 2026:** 10 Hz ramp + 8 kHz sine composite AWG LUT and single-output Lock-In CSV logging.
+- **Dec 17, 2026:** Rolling averages, peak-based trigger calibration, GUI monitoring, and timing telemetry.
+- **Dec 18, 2026:** Consolidated dark-themed external-Input-1 GUIs (`final_gui_and_acquisition_avg.py`, `unavg.py`), mV plots, zoom/pan, and ramp/LPF sweeps.
+- **Dec 22, 2026:** Repo reorganization (`legacy/`, `tests/`), `requirements.txt`, `pyproject.toml`, `USER_GUIDE.md`, and initial Mermaid flowcharts.
+- **Dec 23, 2026:** Async disk writer, ping-pong LO switching, Adaptive EMA, 2-slot MIM `dual` mode, FFT trough/phase alignment, warm session reuse, blitted animations, **Photonics Lab · Photodetector** rebrand & icon, real benchmark charts, and modular capability tests.
