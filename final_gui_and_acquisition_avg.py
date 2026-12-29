@@ -2177,8 +2177,8 @@ def launch_gui(
         except Exception:
             pass
     root.title(APP_TITLE)
-    root.geometry("1400x850")
-    root.minsize(1160, 660)
+    root.geometry("1460x850")
+    root.minsize(1200, 660)
     root.configure(bg="#090F1D")
 
     header_icon_img = None
@@ -2311,9 +2311,11 @@ def launch_gui(
     zoom_in_btn = ttk.Button(actions, text="＋ Zoom", style="Tool.TButton")
     zoom_out_btn = ttk.Button(actions, text="－ Zoom", style="Tool.TButton")
     reset_zoom_btn = ttk.Button(actions, text="⟲ Reset", style="Tool.TButton")
+    fit_btn = ttk.Button(actions, text="Fit 1f", style="Ghost.TButton")
     zoom_in_btn.pack(side=tk.LEFT, padx=(0, 3))
     zoom_out_btn.pack(side=tk.LEFT, padx=(0, 3))
-    reset_zoom_btn.pack(side=tk.LEFT)
+    reset_zoom_btn.pack(side=tk.LEFT, padx=(0, 6))
+    fit_btn.pack(side=tk.LEFT)
 
     cycle_badge_var = tk.StringVar(
         value=f"Cycles: {latest_payload.get('cycle', 0)}  |  Saved: {latest_payload.get('kept_folders', 0)}/{MAX_SAVED_TIMESTAMP_FOLDERS}"
@@ -2643,6 +2645,86 @@ def launch_gui(
     stop_btn.config(command=lambda: (stop_event.set(), status_var.set("Stopping after current cycle...")))
     disconnect_btn.config(command=disconnect_moku)
 
+    def _show_wms_fit_window(fit_res: Any, out_dir: Path) -> None:
+        win = tk.Toplevel(root)
+        win.title("WMS-1f Voigt Autofit Result")
+        win.geometry("860x560")
+        win.configure(bg="#090F1D")
+        try:
+            if ICON_ICO_PATH.exists():
+                win.iconbitmap(default=str(ICON_ICO_PATH))
+        except Exception:
+            pass
+        warn_txt = f"  |  {'; '.join(fit_res.warnings)}" if fit_res.warnings else ""
+        tk.Label(
+            win,
+            text=(
+                f"P = {fit_res.pressure_bar:.3f} bar  |  H₂O = {fit_res.mole_percent:.3f}%  |  "
+                f"R² = {fit_res.r_squared:.4f}  |  RMSE = {fit_res.rmse:.4g}  |  "
+                f"{fit_res.elapsed_s * 1000:.0f} ms{warn_txt}"
+            ),
+            bg="#0F172A", fg="#38BDF8", font=("Consolas", 9, "bold"),
+            padx=12, pady=8, anchor="w",
+        ).pack(fill=tk.X, padx=10, pady=(10, 4))
+        fit_fig = Figure(figsize=(8.2, 4.4), dpi=100, facecolor="#090F1D")
+        fgs = fit_fig.add_gridspec(2, 1, height_ratios=[2.2, 1.0], left=0.09, right=0.97, top=0.92, bottom=0.11, hspace=0.35)
+        ax1 = fit_fig.add_subplot(fgs[0, 0], facecolor="#0F172A")
+        ax2 = fit_fig.add_subplot(fgs[1, 0], facecolor="#0F172A")
+        for a in (ax1, ax2):
+            a.tick_params(colors="#CBD5E1", labelsize=8)
+            a.spines["top"].set_visible(False)
+            a.spines["right"].set_visible(False)
+            a.spines["left"].set_color("#334155")
+            a.spines["bottom"].set_color("#334155")
+            a.grid(True, linestyle="--", linewidth=0.5, color="#1E293B")
+        ax1.plot(fit_res.wavelength_nm, fit_res.lhs, color="#38BDF8", lw=1.5, marker=".", ms=3.0, label="LHS (R1f / baseline)")
+        ax1.plot(fit_res.wavelength_nm, fit_res.rhs, color="#F43F5E", lw=1.7, label="RHS (HITRAN Voigt fit)")
+        ax1.set_ylabel("Normalized R1f", color="#E2E8F0", fontsize=8.5)
+        ax1.set_title(f"Saved: {_display_root_label(out_dir)}/wms_fit.json & wms_fit_plot.png", loc="left", color="#94A3B8", fontsize=8.5)
+        ax1.legend(loc="best", fontsize=8, facecolor="#090F1D", edgecolor="#334155")
+        ax2.plot(fit_res.wavelength_nm, fit_res.residual, color="#34D399", lw=1.2)
+        ax2.axhline(0.0, color="#64748B", lw=0.8, ls="--")
+        ax2.set_xlabel("Wavelength (nm)", color="#E2E8F0", fontsize=8.5)
+        ax2.set_ylabel("Residual", color="#E2E8F0", fontsize=8.5)
+        fit_canvas = FigureCanvasTkAgg(fit_fig, master=win)
+        fit_canvas.get_tk_widget().configure(bg="#090F1D", highlightthickness=0)
+        fit_canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True, padx=10, pady=(4, 10))
+        fit_canvas.draw()
+
+    def run_wms_fit_async() -> None:
+        with payload_lock:
+            snap = dict(latest_payload)
+        r1f_data = snap.get("1f_avg") if snap.get("1f_avg") is not None else snap.get("1f_raw")
+        if r1f_data is None:
+            status_var.set("No 1f trace available to fit yet — capture or load data first.")
+            return
+        r2f_data = snap.get("2f_avg") if snap.get("2f_avg") is not None else snap.get("2f_raw")
+        pd_data = snap.get("input_v")
+        folder_name = snap.get("folder")
+        out_dir = (universal_root / folder_name) if (folder_name and (universal_root / folder_name).is_dir()) else (universal_root.parent / "wms_fit")
+        fit_btn.config(state=tk.DISABLED)
+        status_var.set("Running WMS-1f Voigt autofit...")
+
+        def _fit_worker() -> None:
+            try:
+                import wms_autofit as wms
+                res = wms.fit_wms_1f(
+                    r1f=np.asarray(r1f_data, dtype=float),
+                    r2f=(None if r2f_data is None else np.asarray(r2f_data, dtype=float)),
+                    pd_signal=(None if pd_data is None else np.asarray(pd_data, dtype=float)),
+                )
+                wms.save_fit_outputs(res, out_dir)
+                ui_events.put(("wms_fit", (res, out_dir)))
+            except Exception as exc:
+                _log_err("wms-fit", exc)
+                ui_events.put(("status", f"WMS Fit error · {type(exc).__name__}: {exc}"))
+            finally:
+                ui_events.put(("fit_done", None))
+
+        threading.Thread(target=_fit_worker, daemon=True).start()
+
+    fit_btn.config(command=run_wms_fit_async)
+
     def _begin_transition(snap: Dict[str, Any], instant: bool = False) -> None:
         if not snap or snap.get("time_s") is None:
             return
@@ -2823,6 +2905,14 @@ def launch_gui(
                 _apply_conn_pill(val[0], val[1])
             elif kind == "refresh_btns":
                 _refresh_disconnect_btn()
+            elif kind == "wms_fit":
+                fit_res, out_dir = val
+                status_var.set(
+                    f"WMS Fit: P={fit_res.pressure_bar:.3f} bar · H₂O={fit_res.mole_percent:.3f}% · R²={fit_res.r_squared:.4f}"
+                )
+                _show_wms_fit_window(fit_res, out_dir)
+            elif kind == "fit_done":
+                fit_btn.config(state=tk.NORMAL)
             elif kind == "finished":
                 start_btn.config(state=tk.NORMAL)
                 stop_btn.config(state=tk.DISABLED)
