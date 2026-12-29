@@ -1,6 +1,6 @@
 # <img src="assets/photodetector_icon.png" width="34" align="absmiddle" alt="Photodetector Icon"/> Moku:Go Photonics Lab, IITGN
 
-Real-time **Moku:Go Lock-In Amplifier (`1f` / `2f`)** photodetector acquisition, visualization, and **calibration-free HITRAN H₂O WMS-1f Voigt autofitting** suite for **Moku:Go Photonics Lab, IITGN**. It reads an **external waveform generator on Input 1**, **automatically detects the carrier (`250 Hz–500 kHz`) and ramp (`0.5–250 Hz`) frequencies**, demodulates **Polar `R`** at **1f** and **2f** in either **peak-triggered `single` mode** or **fast 2-slot Multi-Instrument `dual` mode** (near-peak `MainOutput` `Auto` trigger lock), aligns traces via raw trough rolling + FFT circular cross-correlation, filters noise with **Adaptive EMA**, animates traces smoothly at **~13 ms/frame** via Matplotlib blitting, saves **self-contained 6-file per-frame folders** (`input.csv`, `1f_averaged.csv`, `2f_averaged.csv`, `1f_raw.csv`, `2f_raw.csv`, `frame_meta.json`), and fits pressure + H₂O mole fraction directly via the **`Fit 1f`** button or CLI.
+Real-time **Moku:Go Lock-In Amplifier (`1f` / `2f`)** photodetector acquisition, visualization, and **calibration-free HITRAN H₂O WMS-1f Voigt autofitting** suite for **Moku:Go Photonics Lab, IITGN**. It reads an **external waveform generator on Input 1**, **automatically detects the carrier (`250 Hz–500 kHz`) and ramp (`0.5–250 Hz`) frequencies**, demodulates **Polar `R`** at **1f** and **2f** in either **peak-triggered `single` mode** or **fast 2-slot Multi-Instrument `dual` mode** (near-peak `MainOutput` `Auto` trigger lock), aligns traces via raw trough rolling + FFT circular cross-correlation, filters noise with **Adaptive EMA**, animates traces smoothly at **~13 ms/frame** via Matplotlib blitting, saves **self-contained 8-file per-frame folders** (`input.csv`, `1f_averaged.csv`, `2f_averaged.csv`, `1f_raw.csv`, `2f_raw.csv`, `frame_meta.json`, `wms_fit.json`, `wms_fit_plot.png`) automatically on every captured frame, and lets you inspect fits interactively via **`Fit 1f`** or CLI.
 
 > **New to this project?** Start with [Quick Start](#quick-start-windows) below, then follow the complete step-by-step [USER_GUIDE.md](USER_GUIDE.md).
 
@@ -10,7 +10,7 @@ Real-time **Moku:Go Lock-In Amplifier (`1f` / `2f`)** photodetector acquisition,
 
 ```text
 moku-photonics-lab/
-├── final_gui_and_acquisition_avg.py  # Primary GUI: Photonics Lab · Photodetector (auto-freq, single/dual, Adaptive EMA, Fit 1f)
+├── final_gui_and_acquisition_avg.py  # Primary GUI: Photonics Lab · Photodetector (auto-freq, single/dual, Adaptive EMA, auto WMS fit)
 ├── wms_autofit.py                    # Calibration-free HITRAN H₂O (~7185.6 cm⁻¹) WMS-1f Voigt autofitting (pure NumPy + stdlib)
 ├── unavg.py                          # Lightweight GUI: unaveraged single frames per folder only
 ├── calibration/                      # All 4 real WMS spectroscopy calibration assets
@@ -43,7 +43,7 @@ moku-photonics-lab/
 │   ├── test_adaptive_ema.py          # AdaptiveEMATraceAverage (noise, jumps, ADC floor, validation)
 │   ├── test_alignment_and_trigger.py # Trough roll, FFT xcorr alignment & near-peak trigger
 │   ├── test_session_and_modes.py     # Warm session reuse, single vs. dual modes & error release
-│   ├── test_storage_and_timing.py    # Async writer (6-file folders), tail-only reader, pruning & timing telemetry
+│   ├── test_storage_and_timing.py    # Async writer (8-file folders w/ auto WMS), tail-only reader, pruning & timing telemetry
 │   ├── test_auto_freq_detect.py      # Unaliased carrier/ramp auto-detection, mid-run shift tracking & timebase restore
 │   ├── test_wms_autofit.py           # Pure-NumPy HITRAN Voigt autofit, Del_nu.csv loading & JSON/plot export
 │   ├── test_active_guis.py           # End-to-end integration tests for active GUIs
@@ -187,10 +187,10 @@ Or test **any individual capability** in isolation (no Moku hardware required):
 | **Adaptive EMA** | `pytest tests/test_adaptive_ema.py -v` | 12-bit ADC noise floor, Gaussian suppression, `z > 4σ` jump acceleration, `min_frames_for_jump`, timebase reset, param validation |
 | **Alignment & Trigger** | `pytest tests/test_alignment_and_trigger.py -v` | Bias-free raw trough detection, circular rolling, FFT cross-correlation lag lock, near-peak `Normal` trigger clamping & fallback |
 | **Sessions & Modes** | `pytest tests/test_session_and_modes.py -v` | `MokuSessionHolder` warm reuse & error release, `single` ping-pong LO + `wait_reacquire=True`, `dual` MIM `Auto` trigger + zero LO switches |
-| **Storage & Timing** | `pytest tests/test_storage_and_timing.py -v` | Tail-only raw CSV reader & sorting, hydration, folder pruning, `_AsyncDiskWriter` (all 6 per-frame files), `TimingLog`, JSON/CSV reports |
+| **Storage & Timing** | `pytest tests/test_storage_and_timing.py -v` | Tail-only raw CSV reader & sorting, hydration, folder pruning, `_AsyncDiskWriter` (all 8 per-frame files incl. `wms_fit.json` & `wms_fit_plot.png`), `TimingLog`, JSON/CSV reports |
 | **Auto Frequency Detection** | `pytest tests/test_auto_freq_detect.py -v` | Unaliased carrier (`250 Hz–500 kHz`) & ramp (`0.5–250 Hz`) detection, mid-run shift tracking, `try...finally` timebase restore |
 | **WMS-1f Voigt Autofitting** | `pytest tests/test_wms_autofit.py -v` | Real `HITRAN`/`Psi_1`/`Del_nu.csv`/`Resonator` loading, quadrature accuracy, synthetic ground-truth recovery, folder JSON/PNG output |
-| **Active GUI Integration** | `pytest tests/test_active_guis.py -v` | End-to-end runs of `final_gui_and_acquisition_avg.py` and `unavg.py`, 6-file folder checks, cached payload & label formatting |
+| **Active GUI Integration** | `pytest tests/test_active_guis.py -v` | End-to-end runs of `final_gui_and_acquisition_avg.py` and `unavg.py`, 8-file folder checks, cached payload & label formatting |
 | **Legacy Compatibility** | `pytest tests/test_lockin_harmonics_gui.py tests/test_lockin_only_capture.py -v` | Historical script regression coverage |
 
 **Live-hardware probes (requires connected Moku:Go + `$env:MOKU_IP`):**
@@ -209,7 +209,8 @@ python tests/test_dual_lockin.py --ip <MOKU_IP> --frames 5 --timeout 15
 
 Built directly from pure **NumPy + Python stdlib** (no `scipy`, `pandas`, or `openpyxl` required) with all 4 real calibration assets in [`calibration/`](calibration/README.md):
 
-- **In the GUI:** Click **`Fit 1f`** on the toolbar of `final_gui_and_acquisition_avg.py` to run non-blocking calibration-free fitting on the latest captured frame and inspect the dark-themed Voigt fit + residual popup.
+- **Automatically during acquisition:** Enabled by default (`DEFAULT_AUTO_WMS_FIT = True`). On the background `_AsyncDiskWriter` thread — using cached calibration tables, warm-started Nelder–Mead, and thread-safe `FigureCanvasAgg` rendering (**~289 ms/frame** steady-state, >2.5× faster than `dual` mode's `725 ms/cycle`) — every timestamp folder receives `wms_fit.json` and `wms_fit_plot.png` before pruning. Pass `--no-auto-wms-fit` to disable.
+- **On-demand in the GUI:** Click **`Fit 1f`** on the toolbar of `final_gui_and_acquisition_avg.py` to open the dark-themed Voigt fit + residual popup.
 - **From the CLI:**
   ```powershell
   # Fit a captured timestamp folder (writes wms_fit.json + wms_fit_plot.png inside the folder)
@@ -252,8 +253,8 @@ work results\lockin_only\
 │   ├── 1f_raw.csv            # Raw single-frame 1f trace for this cycle
 │   ├── 2f_raw.csv            # Raw single-frame 2f trace for this cycle
 │   ├── frame_meta.json       # Frame metadata (freqs, ramp, LPF, span, EMA state, trigger, peak metrics)
-│   ├── wms_fit.json          # (optional, after Fit 1f / CLI) fitted pressure, H₂O %, R², RMSE & sources
-│   └── wms_fit_plot.png      # (optional, after Fit 1f / CLI) dark-themed Voigt fit & residual plot
+│   ├── wms_fit.json          # Auto-saved processed fit (pressure, H₂O %, R², RMSE & calibration sources)
+│   └── wms_fit_plot.png      # Auto-saved dark-themed Voigt fit & residual plot
 ├── raw_unaveraged_data\      # (avg GUI only) rolling latest 100 raw frames per harmonic (restart hydration)
 │   ├── 1f_100_frames.csv
 │   └── 2f_100_frames.csv

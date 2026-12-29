@@ -68,6 +68,7 @@ GET_DATA_TIMEOUT_S = 60.0
 
 # Automatic input signal frequency detection & dynamic Lock-In tuning
 AUTO_DETECT_DEFAULT = True
+DEFAULT_AUTO_WMS_FIT = True
 AUTO_SLOW_PROBE_SPAN_S = 0.4        # fs=2.56 kHz, df=2.5 Hz (4 cycles @ 10 Hz ramp)
 AUTO_ULTRA_SLOW_PROBE_SPAN_S = 2.0  # optional fallback for slow 0.5–2.5 Hz ramps
 AUTO_FAST_PROBE_SPAN_S = 0.001      # fs=1.024 MHz, Nyq=512 kHz (unaliased carrier >= 3 kHz)
@@ -1380,9 +1381,12 @@ class _AsyncDiskWriter:
     def __init__(
         self, universal_root: Path, timing_log: TimingLog, saved_folders: Deque[Path],
         windows: Dict[str, RollingUnaveragedWindow], win_paths: Dict[str, Path], write_every: int,
+        auto_wms_fit: bool = DEFAULT_AUTO_WMS_FIT,
     ) -> None:
         self.universal_root, self.timing_log, self.saved_folders = universal_root, timing_log, saved_folders
         self.windows, self.win_paths, self.write_every = windows, win_paths, write_every
+        self.auto_wms_fit = bool(auto_wms_fit)
+        self._wms_warm_guess: Optional[Tuple[float, float]] = None
         self._q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=16)
         self._error: Optional[BaseException] = None
         self._last_cycle = 0
@@ -1473,6 +1477,42 @@ class _AsyncDiskWriter:
             tmp.replace(p)
 
         _timed(self.timing_log, "save_frame_meta", _save_meta, harmonic="all", frame_id=cid)
+        if self.auto_wms_fit:
+            def _save_wms_processed() -> None:
+                try:
+                    import wms_autofit as wms
+                    r1f_avg = np.asarray(snaps["1f"][1], dtype=float)
+                    r2f_avg = np.asarray(snaps["2f"][1], dtype=float)
+                    pd_trace = np.asarray(inv, dtype=float)
+                    use_warm = self._wms_warm_guess is not None
+                    guess = self._wms_warm_guess if use_warm else (0.8, 1.5)
+                    res = wms.fit_wms_1f(
+                        r1f=r1f_avg,
+                        r2f=r2f_avg,
+                        pd_signal=pd_trace,
+                        initial_guess=guess,
+                        target_points=100,
+                        warm_start=use_warm,
+                    )
+                    wms.save_fit_outputs(res, tdir)
+                    if (
+                        np.isfinite(res.pressure_atm)
+                        and np.isfinite(res.mole_percent)
+                        and 1e-4 < res.pressure_atm < 50.0
+                        and 0.0 <= res.mole_percent <= 100.0
+                    ):
+                        self._wms_warm_guess = (float(res.pressure_atm), float(res.mole_percent))
+                except Exception as exc:
+                    err_path = tdir / "wms_fit.json"
+                    err_tmp = err_path.with_suffix(".json.tmp")
+                    err_tmp.write_text(
+                        json.dumps({"status": "failed", "error": f"{type(exc).__name__}: {exc}"}, indent=2),
+                        encoding="utf-8",
+                    )
+                    err_tmp.replace(err_path)
+                    _log_err("auto-wms-fit", exc)
+
+            _timed(self.timing_log, "save_wms_fit", _save_wms_processed, harmonic="1f", frame_id=cid)
         self.saved_folders.append(tdir)
         _prune_folders(self.saved_folders)
         self._last_cycle = cid
@@ -1656,6 +1696,7 @@ def run_capture(
     capture_mode: str = DEFAULT_CAPTURE_MODE,
     roll_to_trough: bool = True,
     auto_detect: bool = AUTO_DETECT_DEFAULT,
+    auto_wms_fit: bool = DEFAULT_AUTO_WMS_FIT,
     timing_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     frame_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     session_holder: Optional[MokuSessionHolder] = None,
@@ -1695,7 +1736,10 @@ def run_capture(
         _sync_from_existing_raw_window(win_paths[h], avgs[h], windows[h], expected_span_s=active_span_s)
         for h in ("1f", "2f")
     ]
-    writer = _AsyncDiskWriter(universal_root, timing_log, saved_folders, windows, win_paths, window_write_every)
+    writer = _AsyncDiskWriter(
+        universal_root, timing_log, saved_folders, windows, win_paths, window_write_every,
+        auto_wms_fit=auto_wms_fit,
+    )
     cycle_count = max(len(saved_folders), *last_ids)
     session_cycles = 0
     cal_input_t: Optional[np.ndarray] = None
@@ -2232,6 +2276,7 @@ def launch_gui(
     roll_to_trough: bool = True,
     display_offset_ms: float = DEFAULT_DISPLAY_OFFSET_MS,
     auto_detect: bool = AUTO_DETECT_DEFAULT,
+    auto_wms_fit: bool = DEFAULT_AUTO_WMS_FIT,
 ) -> None:
     import tkinter as tk
     from tkinter import ttk
@@ -2693,6 +2738,7 @@ def launch_gui(
                     capture_mode=mode,
                     roll_to_trough=use_roll,
                     auto_detect=use_auto,
+                    auto_wms_fit=auto_wms_fit,
                     frame_callback=on_frame,
                     session_holder=session_holder,
                     state_callback=lambda k, t: ui_events.put(("conn", (k, t))),
@@ -3051,6 +3097,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--window-write-every", type=int, default=DEFAULT_WINDOW_WRITE_EVERY)
     parser.add_argument("--no-roll", action="store_true", help="Disable circular trough roll alignment")
     parser.add_argument("--no-auto-detect", action="store_true", help="Disable automatic input frequency detection and tuning")
+    parser.add_argument("--no-auto-wms-fit", action="store_true", help="Disable automatic per-frame WMS-1f Voigt processing")
     parser.add_argument(
         "--output-root",
         type=Path,
@@ -3079,6 +3126,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         roll_to_trough=not args.no_roll,
         display_offset_ms=args.display_offset_ms,
         auto_detect=not args.no_auto_detect,
+        auto_wms_fit=not args.no_auto_wms_fit,
     )
     return 0
 

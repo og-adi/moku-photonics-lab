@@ -121,6 +121,10 @@ def test_async_disk_writer_writes_all_outputs_and_flushes(tmp_path: Path) -> Non
     assert (saved[0] / "2f_raw.csv").exists()
     assert (saved[0] / "input.csv").exists()
     assert (saved[0] / "frame_meta.json").exists()
+    assert (saved[0] / "wms_fit.json").exists()
+    assert (saved[0] / "wms_fit_plot.png").exists()
+    wms_payload = json.loads((saved[0] / "wms_fit.json").read_text(encoding="utf-8"))
+    assert "pressure_bar" in wms_payload and "mole_percent" in wms_payload and "r_squared" in wms_payload
     fmeta = json.loads((saved[0] / "frame_meta.json").read_text(encoding="utf-8"))
     assert fmeta["frame_id"] == 1
     assert fmeta["1f_freq_hz"] == 8000.0

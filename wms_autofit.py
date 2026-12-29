@@ -17,6 +17,7 @@ import argparse
 import csv
 import json
 import math
+import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -196,11 +197,23 @@ def read_numeric_xlsx(path: Path) -> np.ndarray:
     return _parse_numeric_rows(rows)
 
 
+_TABLE_CACHE_LOCK = threading.Lock()
+_TABLE_CACHE: Dict[Tuple[str, int, int], np.ndarray] = {}
+
+
 def read_numeric_table(path: Path) -> np.ndarray:
     p = Path(path)
-    if p.suffix.lower() == ".xlsx":
-        return read_numeric_xlsx(p)
-    return read_numeric_csv(p)
+    st = p.stat()
+    key = (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    with _TABLE_CACHE_LOCK:
+        cached = _TABLE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    arr = read_numeric_xlsx(p) if p.suffix.lower() == ".xlsx" else read_numeric_csv(p)
+    arr.setflags(write=False)
+    with _TABLE_CACHE_LOCK:
+        _TABLE_CACHE[key] = arr
+    return arr
 
 
 def load_hitran_lines(path: Path) -> HitranLines:
@@ -516,6 +529,7 @@ def fit_wms_1f(
     n_quad: int = 32,
     i_over_di1_override: Optional[float] = None,
     line_center_idx: Optional[int] = None,
+    warm_start: bool = False,
 ) -> WMSFitResult:
     """Run full calibration-free WMS-1f Voigt fit on a `1f` trace (1024-pt or 10000-pt)."""
     t0 = time.perf_counter()
@@ -650,16 +664,21 @@ def fit_wms_1f(
         diff = lhs - rhs_g
         return float(np.sum(diff * diff))
 
-    # Deterministic multi-start (avoids random initial-guess drift from autofit.py)
-    candidates = [
-        np.asarray(initial_guess, dtype=float),
-        np.array([0.5, 0.5], dtype=float),
-        np.array([1.0, 2.0], dtype=float),
-    ]
+    # Deterministic multi-start (or tight single-start when warm-starting live frame streams)
+    if warm_start:
+        candidates = [np.asarray(initial_guess, dtype=float)]
+        max_iter = 120
+    else:
+        candidates = [
+            np.asarray(initial_guess, dtype=float),
+            np.array([0.5, 0.5], dtype=float),
+            np.array([1.0, 2.0], dtype=float),
+        ]
+        max_iter = 220
     best_x = candidates[0]
     best_sse = float("inf")
     for cand in candidates:
-        x_sol, sse_sol = _nelder_mead_2d(_objective, cand, max_iter=220)
+        x_sol, sse_sol = _nelder_mead_2d(_objective, cand, max_iter=max_iter)
         if sse_sol < best_sse:
             best_x, best_sse = x_sol, sse_sol
 
@@ -702,25 +721,29 @@ def fit_wms_1f(
 
 
 def save_fit_outputs(result: WMSFitResult, output_dir: Path) -> Tuple[Path, Path]:
-    """Save `wms_fit.json` and dark-themed `wms_fit_plot.png` inside `output_dir`."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    """Thread-safely save `wms_fit.json` and dark-themed `wms_fit_plot.png` inside `output_dir`."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     json_path = out / "wms_fit.json"
-    json_path.write_text(json.dumps(result.summary_dict(), indent=2), encoding="utf-8")
+    json_tmp = json_path.with_suffix(".json.tmp")
+    json_tmp.write_text(json.dumps(result.summary_dict(), indent=2), encoding="utf-8")
+    json_tmp.replace(json_path)
 
     plot_path = out / "wms_fit_plot.png"
-    plt.style.use("dark_background")
-    fig, (ax1, ax2) = plt.subplots(
-        2, 1, figsize=(10.5, 6.2), facecolor="#090F1D",
-        gridspec_kw={"height_ratios": [2.2, 1.0]},
+    plot_tmp = plot_path.with_suffix(".png.tmp")
+    fig = Figure(figsize=(9.5, 5.4), dpi=110, facecolor="#090F1D")
+    gs = fig.add_gridspec(
+        2, 1, height_ratios=[2.2, 1.0],
+        left=0.09, right=0.97, top=0.91, bottom=0.11, hspace=0.33,
     )
+    ax1 = fig.add_subplot(gs[0, 0], facecolor="#0F172A")
+    ax2 = fig.add_subplot(gs[1, 0], facecolor="#0F172A")
     for ax in (ax1, ax2):
-        ax.set_facecolor("#0F172A")
+        ax.tick_params(colors="#CBD5E1", labelsize=8.5)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
         ax.spines["left"].set_color("#334155")
@@ -731,20 +754,24 @@ def save_fit_outputs(result: WMSFitResult, output_dir: Path) -> Tuple[Path, Path
     ax1.plot(result.wavelength_nm, result.rhs, color="#F43F5E", lw=1.8, label="HITRAN Voigt Model (RHS)")
     ax1.set_title(
         f"WMS-1f Voigt Autofit  |  P = {result.pressure_bar:.3f} bar  |  H₂O = {result.mole_percent:.3f}%  |  R² = {result.r_squared:.4f}",
-        loc="left", color="#F8FAFC", fontsize=11, fontweight="bold",
+        loc="left", color="#F8FAFC", fontsize=10.5, fontweight="bold",
     )
-    ax1.set_ylabel("Normalized R1f", color="#E2E8F0")
-    ax1.legend(loc="best", fontsize=8.5, facecolor="#090F1D", edgecolor="#334155")
+    ax1.set_ylabel("Normalized R1f", color="#E2E8F0", fontsize=9)
+    leg1 = ax1.legend(loc="best", fontsize=8.0, facecolor="#090F1D", edgecolor="#334155")
+    for txt in leg1.get_texts():
+        txt.set_color("#E2E8F0")
 
     ax2.plot(result.wavelength_nm, result.residual, color="#34D399", lw=1.2, label=f"Residual (RMSE={result.rmse:.4g})")
     ax2.axhline(0.0, color="#64748B", lw=0.8, ls="--")
-    ax2.set_xlabel("Wavelength (nm)", color="#E2E8F0")
-    ax2.set_ylabel("Residual", color="#E2E8F0")
-    ax2.legend(loc="best", fontsize=8.5, facecolor="#090F1D", edgecolor="#334155")
+    ax2.set_xlabel("Wavelength (nm)", color="#E2E8F0", fontsize=9)
+    ax2.set_ylabel("Residual", color="#E2E8F0", fontsize=9)
+    leg2 = ax2.legend(loc="best", fontsize=8.0, facecolor="#090F1D", edgecolor="#334155")
+    for txt in leg2.get_texts():
+        txt.set_color("#E2E8F0")
 
-    plt.tight_layout()
-    fig.savefig(plot_path, dpi=150, facecolor="#090F1D")
-    plt.close(fig)
+    FigureCanvasAgg(fig)
+    fig.savefig(plot_tmp, dpi=110, format="png", facecolor="#090F1D")
+    plot_tmp.replace(plot_path)
     return json_path, plot_path
 
 

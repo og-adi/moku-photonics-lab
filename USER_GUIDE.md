@@ -93,7 +93,7 @@ Open **PowerShell** in the project root folder (`moku-photonics-lab`):
 ## 4. Running a Capture (GUI Walkthrough)
 
 ### Choosing the right script
-- **Use `final_gui_and_acquisition_avg.py`** when you want **Adaptive EMA averaging**, automatic ramp/carrier detection, `single`/`dual` capture modes, smooth blitted plots, self-contained 6-file per-frame folders, and one-click **`Fit 1f`** WMS-1f Voigt autofitting.
+- **Use `final_gui_and_acquisition_avg.py`** when you want **Adaptive EMA averaging**, automatic ramp/carrier detection, `single`/`dual` capture modes, smooth blitted plots, and **self-contained 8-file per-frame folders** (raw, averaged, metadata, and automatic `wms_fit.json` + `wms_fit_plot.png` processed output on every captured frame; pass `--no-auto-wms-fit` to skip).
 - **Use `unavg.py`** when you want the **fastest disk writes** with a single unaveraged `1f.csv`, `2f.csv`, and `input.csv` inside each timestamp folder.
 
 ### Step-by-step capture
@@ -165,6 +165,11 @@ All active runs save into `work results\lockin_only\` (you can override the pare
 ### `1f_raw.csv`, `2f_raw.csv`, and `frame_meta.json` *(avg GUI, saved in every timestamp folder)*
 - `1f_raw.csv` & `2f_raw.csv` use the same 8-column `FRAME_FIELDS` schema as `input.csv`, storing the single unaveraged `1f`/`2f` trace captured for that exact timestamp folder.
 - `frame_meta.json` stores that frame's complete capture snapshot (`frame_id`, `session_cycle`, `captured_at`, `capture_mode`, `roll_to_trough`, `trough_idx`, `1f_freq_hz`, `2f_freq_hz`, `ramp_freq_hz`, `filter_hz`, `capture_span_s`, `1f_acq_s`, `2f_acq_s`, `ema_alpha`, `1f_ema_alpha`, `2f_ema_alpha`, `1f_ema_triggered`, `2f_ema_triggered`, `1f_max_z`, `2f_max_z`, `1f_frames_averaged`, `2f_frames_averaged`, `average_window_frames`, `1f_peak_mv`, `1f_t_peak_ms`, `2f_peak_mv`, `2f_t_peak_ms`, `input_peak_mv`, `trigger_note`).
+
+### `wms_fit.json` and `wms_fit_plot.png` *(avg GUI, auto-generated in every timestamp folder)*
+- Automatically fitted on the background writer thread (`~289 ms/frame` steady-state via calibration caching, warm-start optimization, and thread-safe `FigureCanvasAgg` rendering) before folder pruning. Disable with `--no-auto-wms-fit` if desired.
+- `wms_fit.json` holds `pressure_atm`, `pressure_bar`, `mole_percent`, `r_squared`, `rmse`, `sse`, `elapsed_s`, `n_points`, calibration sources (`Del_nu.csv`, `Psi_1.xlsx`, `Resonator.xlsx`), and any warnings (or `{"status": "failed", "error": ...}` if an unexpected error occurs).
+- `wms_fit_plot.png` shows the dark-themed normalized `R1f` Voigt fit and residual curve.
 
 ### `1f_averaged.csv` and `2f_averaged.csv`
 | Column | Description |

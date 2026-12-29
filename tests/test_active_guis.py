@@ -178,6 +178,8 @@ def test_avg_run_capture_resets_tracker_and_saves_consistent_outputs(
         assert (folder / "2f_raw.csv").exists()
         assert (folder / "input.csv").exists()
         assert (folder / "frame_meta.json").exists()
+        assert (folder / "wms_fit.json").exists()
+        assert (folder / "wms_fit_plot.png").exists()
     latest = ts_folders[-1]
     meta = json.loads((latest / "frame_meta.json").read_text(encoding="utf-8"))
     assert meta["capture_mode"] == "single"
