@@ -477,6 +477,7 @@ def test_dual_mim_parallel_capture(monkeypatch, tmp_path: Path) -> None:
         average_window=5,
         max_valid_cycles=3,
         capture_mode="dual",
+        auto_detect=False,
         frame_callback=frames_seen.append,
     )
 

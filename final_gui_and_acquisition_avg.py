@@ -66,6 +66,25 @@ TRIGGER_HYSTERESIS_V = 0.01
 TRIGGER_PEAK_MARGIN_V = 0.02
 GET_DATA_TIMEOUT_S = 60.0
 
+# Automatic input signal frequency detection & dynamic Lock-In tuning
+AUTO_DETECT_DEFAULT = True
+AUTO_SLOW_PROBE_SPAN_S = 0.4        # fs=2.56 kHz, df=2.5 Hz (4 cycles @ 10 Hz ramp)
+AUTO_ULTRA_SLOW_PROBE_SPAN_S = 2.0  # optional fallback for slow 0.5–2.5 Hz ramps
+AUTO_FAST_PROBE_SPAN_S = 0.001      # fs=1.024 MHz, Nyq=512 kHz (unaliased carrier >= 3 kHz)
+AUTO_MID_PROBE_SPAN_S = 0.02        # fs=51.2 kHz, Nyq=25.6 kHz (250 Hz-20 kHz fallback)
+AUTO_MIN_MOD_HZ = 250.0
+AUTO_MAX_MOD_HZ = 500_000.0
+AUTO_MIN_RAMP_HZ = 0.5
+AUTO_MAX_RAMP_HZ = 250.0
+AUTO_MIN_SPAN_S = 0.01
+AUTO_MAX_SPAN_S = 1.0
+AUTO_MIN_FILTER_HZ = 10.0
+AUTO_MAX_FILTER_HZ = 100_000.0
+AUTO_MIN_SNR_DB = 12.0
+AUTO_SHIFT_CONFIRM_FRAMES = 3
+AUTO_REDETECT_COOLDOWN_CYCLES = 5
+AUTO_DUAL_RAMP_CHECK_CYCLES = 10    # periodic Input1 ramp/carrier re-check in dual mode (~7 s)
+
 APP_TITLE = "Photonics Lab · Photodetector"
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 ICON_ICO_PATH = ASSETS_DIR / "photodetector_icon.ico"
@@ -100,6 +119,30 @@ def _log_err(prefix: str, exc: BaseException) -> None:
     traceback.print_exc(file=sys.stderr)
 
 
+def _is_link_drop_error(exc: BaseException) -> bool:
+    """Return True when an exception indicates the network/USB link to Moku is dead."""
+    name = type(exc).__name__
+    if isinstance(exc, (OSError, TimeoutError, ConnectionError)):
+        return True
+    if name in ("MissingApiServer", "MokuNotFound"):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in (
+        "winerror 10051", "winerror 10054", "winerror 10060", "winerror 10065",
+        "unreachable network", "unreachable host", "connection aborted",
+        "connection reset", "timed out", "can't connect to the api server",
+    ))
+
+
+def _friendly_moku_error(exc: BaseException) -> str:
+    name = type(exc).__name__
+    if _is_link_drop_error(exc):
+        if name == "MissingApiServer":
+            return "Moku API server disconnected — check USB/Ethernet/Wi-Fi cable & power, then retry."
+        return f"Moku link lost ({name}) — check cable/network & IP, then retry."
+    return f"{name}: {exc}"
+
+
 def universal_lockin_only_root(output_root: Path) -> Path:
     resolved = Path(output_root)
     return resolved if resolved.name == "lockin_only" else resolved / "lockin_only"
@@ -127,6 +170,407 @@ def _format_avg_timing_label(snap: Dict[str, Any]) -> str:
 
 def _format_freq_label(freq_hz: float) -> str:
     return f"{freq_hz / 1_000.0:.2f} kHz" if freq_hz >= 1_000.0 else f"{freq_hz:.1f} Hz"
+
+
+def _parabolic_peak_freq(freqs: np.ndarray, mag: np.ndarray, idx: int) -> float:
+    """Sub-bin frequency estimate via quadratic interpolation on log-magnitude FFT bins."""
+    if idx <= 0 or idx >= len(mag) - 1:
+        return float(freqs[idx])
+    y0 = float(np.log(max(mag[idx - 1], 1e-18)))
+    y1 = float(np.log(max(mag[idx], 1e-18)))
+    y2 = float(np.log(max(mag[idx + 1], 1e-18)))
+    denom = y0 - 2.0 * y1 + y2
+    if abs(denom) < 1e-12:
+        return float(freqs[idx])
+    delta = float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5))
+    df = float(freqs[1] - freqs[0]) if len(freqs) > 1 else 0.0
+    return float(freqs[idx] + delta * df)
+
+
+def _detrend_for_mod_fft(values: np.ndarray) -> np.ndarray:
+    """Extract longest flyback-free segment and remove linear ramp slope for clean carrier FFT."""
+    v = np.asarray(values, dtype=float)
+    n = len(v)
+    if n < 32:
+        return v - float(np.mean(v)) if n else v
+    dv = np.abs(np.diff(v))
+    med_dv = float(np.median(dv))
+    # Detect sharp sawtooth flyback edges without confusing normal sine slope.
+    thresh = max(6.0 * med_dv, 0.12 * float(np.ptp(v)), 1e-6)
+    jumps = np.where(dv > thresh)[0]
+    seg = v
+    if len(jumps) > 0:
+        bounds = np.concatenate(([0], jumps + 1, [n]))
+        best_len = 0
+        best_slice = (0, n)
+        for i in range(len(bounds) - 1):
+            a, b = int(bounds[i]), int(bounds[i + 1])
+            if (b - a) > best_len:
+                best_len = b - a
+                best_slice = (a, b)
+        if best_len >= 128:
+            # Trim 2 boundary samples on each side of the flyback
+            a, b = best_slice
+            a_trim = a + 2 if a > 0 and (b - a) > 136 else a
+            b_trim = b - 2 if b < n and (b - 2 - a_trim) >= 128 else b
+            seg = v[a_trim:b_trim]
+    x = np.arange(len(seg), dtype=float)
+    slope, intercept = np.polyfit(x, seg, 1)
+    return seg - (slope * x + intercept)
+
+
+def _estimate_dominant_peak_hz(
+    time_s: np.ndarray,
+    voltage_v: np.ndarray,
+    min_hz: float,
+    max_hz: float,
+    detrend_ramp: bool = False,
+    min_snr_db: float = AUTO_MIN_SNR_DB,
+    check_subharmonic: bool = False,
+) -> Tuple[Optional[float], float]:
+    """Find the strongest Hann-windowed FFT peak inside [min_hz, max_hz] with SNR gating."""
+    t = np.asarray(time_s, dtype=float)
+    v = np.asarray(voltage_v, dtype=float)
+    if len(t) < 64 or len(v) != len(t):
+        return None, 0.0
+    dt = float(np.median(np.diff(t)))
+    if dt <= 0 or not np.isfinite(dt):
+        return None, 0.0
+    fs = 1.0 / dt
+    hi_hz = min(float(max_hz), 0.45 * fs)
+    # Require at least ~1.5 full cycles in the capture window so partial-cycle ramps
+    # never produce false low-frequency FFT peaks (e.g. 1 Hz ramp on a 0.4 s window).
+    lo_hz = max(float(min_hz), 1.5 * (fs / len(v)))
+    if hi_hz <= lo_hz:
+        return None, 0.0
+
+    sig = _detrend_for_mod_fft(v) if detrend_ramp else (v - float(np.mean(v)))
+    if len(sig) < 64 or float(np.std(sig)) < 1e-9:
+        return None, 0.0
+
+    win = np.hanning(len(sig))
+    # Zero-pad to at least 8192 pts for sharper low-frequency peak resolution
+    n_fft = max(8192, 1 << int(np.ceil(np.log2(max(len(sig), 64)))))
+    mag = np.abs(np.fft.rfft(sig * win, n=n_fft))
+    freqs = np.fft.rfftfreq(n_fft, dt)
+    mask = (freqs >= lo_hz) & (freqs <= hi_hz)
+    idxs = np.where(mask)[0]
+    if len(idxs) < 3:
+        return None, 0.0
+
+    band_mag = mag[idxs]
+    local_best = int(np.argmax(band_mag))
+    # Reject monotonic spectral skirts pinned at the band edge (e.g. sub-cycle leak)
+    if local_best == 0 or local_best == len(idxs) - 1:
+        return None, 0.0
+    best_idx = int(idxs[local_best])
+    peak_mag = float(mag[best_idx])
+    if peak_mag < float(mag[best_idx - 1]) or peak_mag < float(mag[best_idx + 1]):
+        return None, 0.0
+    noise_floor = float(np.median(band_mag)) + 1e-18
+    snr_db = float(20.0 * np.log10(max(peak_mag, 1e-18) / noise_floor))
+    if snr_db < min_snr_db:
+        return None, snr_db
+
+    # Avoid locking onto a strong 2nd harmonic if a clear fundamental sits at f/2.
+    if check_subharmonic:
+        f_best = float(freqs[best_idx])
+        half_f = 0.5 * f_best
+        if half_f >= lo_hz:
+            half_mask = (freqs >= 0.90 * half_f) & (freqs <= 1.10 * half_f)
+            half_idxs = np.where(half_mask)[0]
+            if len(half_idxs) > 0:
+                sub_idx = int(half_idxs[int(np.argmax(mag[half_idxs]))])
+                if float(mag[sub_idx]) >= 0.60 * peak_mag:
+                    best_idx = sub_idx
+
+    return _parabolic_peak_freq(freqs, mag, best_idx), snr_db
+
+
+def _snap_frequency_hz(freq_hz: float) -> float:
+    """Snap near-round frequencies cleanly (e.g. 8001.4 Hz -> 8000 Hz, 10.02 Hz -> 10 Hz)."""
+    f = float(freq_hz)
+    if f <= 0:
+        return f
+    if f < 250.0:
+        step = 1.0 if f >= 20.0 else 0.5
+        tol = max(0.25, 0.015 * f)
+    elif f < 20_000.0:
+        step = 10.0
+        tol = max(3.0, 0.002 * f)
+    else:
+        step = 100.0
+        tol = max(15.0, 0.002 * f)
+    snapped = round(f / step) * step
+    return float(snapped) if abs(f - snapped) <= tol else float(round(f, 1))
+
+
+def _find_ramp_flyback_indices(
+    time_s: np.ndarray, voltage_v: np.ndarray, min_sep_s: float = 0.002
+) -> np.ndarray:
+    """Detect clean sawtooth ramp flyback edge indices (grouped to avoid double-counting)."""
+    v = np.asarray(voltage_v, dtype=float)
+    t = np.asarray(time_s, dtype=float)
+    if len(v) < 16 or len(t) != len(v):
+        return np.array([], dtype=int)
+    ptp = float(np.ptp(v))
+    if ptp < 0.02:
+        return np.array([], dtype=int)
+    dv = np.abs(np.diff(v))
+    med_dv = float(np.median(dv))
+    thresh = max(6.0 * med_dv, 0.25 * ptp, 1e-4)
+    raw_hits = np.where(dv > thresh)[0]
+    if len(raw_hits) == 0:
+        return np.array([], dtype=int)
+    dt = float(np.median(np.diff(t)))
+    min_sep = max(3, int(round(min_sep_s / max(dt, 1e-9))))
+    # Group adjacent high-|dv| samples and keep the single sharpest sample per flyback
+    clusters: List[int] = []
+    cur_best = int(raw_hits[0])
+    for idx_val in raw_hits[1:]:
+        idx = int(idx_val)
+        if idx - cur_best <= min_sep:
+            if dv[idx] > dv[cur_best]:
+                cur_best = idx
+        else:
+            clusters.append(cur_best)
+            cur_best = idx
+    clusters.append(cur_best)
+    return np.asarray(clusters, dtype=int)
+
+
+def _estimate_ramp_frequency_hz(
+    time_s: np.ndarray,
+    voltage_v: np.ndarray,
+    min_hz: float = AUTO_MIN_RAMP_HZ,
+    max_hz: float = AUTO_MAX_RAMP_HZ,
+) -> Tuple[Optional[float], float, str]:
+    """Estimate ramp frequency via exact flyback spacing first, then zero-padded FFT fallback."""
+    t = np.asarray(time_s, dtype=float)
+    v = np.asarray(voltage_v, dtype=float)
+    if len(t) < 64 or len(v) != len(t):
+        return None, 0.0, "none"
+
+    # 1. Exact time-domain sawtooth flyback spacing (zero Hann window leakage!)
+    flybacks = _find_ramp_flyback_indices(t, v)
+    if len(flybacks) >= 2:
+        periods = np.diff(t[flybacks])
+        periods = periods[periods > 0.0]
+        if len(periods) >= 1:
+            med_p = float(np.median(periods))
+            if med_p > 0.0:
+                cv = float(np.std(periods) / med_p) if len(periods) >= 2 else 0.0
+                f_fb = 1.0 / med_p
+                if cv <= 0.15 and min_hz <= f_fb <= max_hz:
+                    return f_fb, 40.0, "flyback"
+
+    # 2. Zero-padded Hann FFT fallback (triangle wave, sine scan, or 1-cycle frame)
+    f_fft, snr = _estimate_dominant_peak_hz(
+        t, v, min_hz, max_hz, detrend_ramp=False, min_snr_db=14.0
+    )
+    if f_fft is not None:
+        return f_fft, snr, "fft"
+    return None, snr, "none"
+
+
+def _format_signal_profile(profile: Dict[str, Any]) -> str:
+    parts = [
+        f"1f={_format_freq_label(profile['f_1f_hz'])}",
+        f"2f={_format_freq_label(profile['f_2f_hz'])}",
+        f"LPF={_format_freq_label(profile['filter_hz'])}",
+    ]
+    if profile.get("ramp_detected") and profile.get("f_ramp_hz"):
+        method = profile.get("ramp_method", "")
+        tag = f" ({method})" if method in ("flyback", "fft") else ""
+        parts.append(f"Ramp={profile['f_ramp_hz']:.1f} Hz{tag}")
+    parts.append(f"Span={profile['capture_span_s'] * 1000.0:.0f} ms")
+    prefix = "Auto" if profile.get("mod_detected") or profile.get("ramp_detected") else "Fallback"
+    return f"{prefix}: " + " · ".join(parts)
+
+
+def _detect_input_signal_profile(
+    inst: LockInAmp,
+    capture_mode: str = "single",
+    timing_log: Optional["TimingLog"] = None,
+    fallback_f1_hz: float = SINE_FREQUENCY_HZ,
+    fallback_span_s: float = CAPTURE_SPAN_S,
+    fallback_filter_hz: float = LOCKIN_FILTER_HZ,
+) -> Dict[str, Any]:
+    """Automatically probe Input 1 across slow + wide + fine spans to identify ramp & carrier frequencies."""
+    single_mon = capture_mode == "dual"
+
+    def _probe_frame(span_s: float, label: str) -> Tuple[np.ndarray, np.ndarray]:
+        inst.set_timebase(0.0, float(span_s))
+        raw = inst.get_data(wait_reacquire=True, timeout=GET_DATA_TIMEOUT_S)
+        if single_mon:
+            t_p, v_p = _validate_single_monitor_frame(raw)
+        else:
+            t_p, v_p, _ = _validate_monitor_frame(raw)
+        if timing_log is not None:
+            timing_log.record(
+                "auto_freq_probe", 0.0, harmonic=label,
+                details=f"span_s={span_s:.6g}; pts={len(t_p)}",
+            )
+        return t_p, v_p
+
+    t0 = time.perf_counter()
+    try:
+        inst.set_trigger(mode="Auto", source="ProbeA", level=0.0)
+    except TypeError:
+        pass
+
+    # 1. Slow probe for ramp/sweep frequency (flyback-exact first, then FFT)
+    capture_span_s = float(fallback_span_s)
+    try:
+        t_slow, v_slow = _probe_frame(AUTO_SLOW_PROBE_SPAN_S, "slow")
+        ramp_hz, ramp_snr, ramp_method = _estimate_ramp_frequency_hz(t_slow, v_slow)
+
+        # 1b. Optional ultra-slow probe ONLY when v_slow shows a true slow linear ramp
+        # (high R^2 against time) — never triggered by an aliased pure high-frequency sine.
+        if ramp_hz is None and float(np.ptp(v_slow)) > 0.05 and len(t_slow) >= 32:
+            t_z = t_slow - float(np.mean(t_slow))
+            v_z = v_slow - float(np.mean(v_slow))
+            denom = float(np.linalg.norm(t_z) * np.linalg.norm(v_z))
+            r2 = float((np.dot(t_z, v_z) / denom) ** 2) if denom > 1e-12 else 0.0
+            if r2 >= 0.60:
+                t_uslow, v_uslow = _probe_frame(AUTO_ULTRA_SLOW_PROBE_SPAN_S, "ultra_slow")
+                ramp_hz, ramp_snr, ramp_method = _estimate_ramp_frequency_hz(t_uslow, v_uslow)
+
+        ramp_detected = ramp_hz is not None
+        if ramp_detected and ramp_hz is not None:
+            ramp_hz = _snap_frequency_hz(ramp_hz)
+            if ramp_hz > 0.0:
+                capture_span_s = float(np.clip(round(1.0 / ramp_hz, 4), AUTO_MIN_SPAN_S, AUTO_MAX_SPAN_S))
+
+        # 2. Fast unaliased probe for modulation carrier (3 kHz–500 kHz; >= 3 cycles in 1 ms)
+        t_fast, v_fast = _probe_frame(AUTO_FAST_PROBE_SPAN_S, "fast")
+        coarse_hz, coarse_snr = _estimate_dominant_peak_hz(
+            t_fast, v_fast, 3_000.0, AUTO_MAX_MOD_HZ, detrend_ramp=True, min_snr_db=AUTO_MIN_SNR_DB, check_subharmonic=True
+        )
+
+        # 3. Mid-band fallback (250 Hz–20 kHz) when fast 1 ms probe misses lower-frequency carriers
+        if coarse_hz is None:
+            t_mid, v_mid = _probe_frame(AUTO_MID_PROBE_SPAN_S, "mid")
+            coarse_hz, coarse_snr = _estimate_dominant_peak_hz(
+                t_mid, v_mid, AUTO_MIN_MOD_HZ, 22_000.0, detrend_ramp=True, min_snr_db=AUTO_MIN_SNR_DB, check_subharmonic=True
+            )
+
+        # 4. Fine zoom probe (~40 full carrier cycles, zero aliasing, sub-bin precision)
+        raw_mod_hz: Optional[float] = None
+        mod_snr = coarse_snr
+        if coarse_hz is not None:
+            fine_span_s = float(np.clip(40.0 / coarse_hz, 0.0005, 0.1))
+            t_fine, v_fine = _probe_frame(fine_span_s, "fine")
+            fine_hz, fine_snr = _estimate_dominant_peak_hz(
+                t_fine, v_fine, max(AUTO_MIN_MOD_HZ, 0.55 * coarse_hz), min(AUTO_MAX_MOD_HZ, 1.45 * coarse_hz),
+                detrend_ramp=True, min_snr_db=max(8.0, AUTO_MIN_SNR_DB - 2.0), check_subharmonic=False,
+            )
+            raw_mod_hz = fine_hz if fine_hz is not None else coarse_hz
+            mod_snr = fine_snr if fine_hz is not None else coarse_snr
+    finally:
+        # Always restore hardware timebase from the fast/fine probe back to the
+        # ramp-matched capture_span_s so it can never stay stuck at e.g. 5 ms!
+        inst.set_timebase(0.0, capture_span_s)
+
+    mod_detected = raw_mod_hz is not None
+    f_1f_hz = _snap_frequency_hz(raw_mod_hz) if (mod_detected and raw_mod_hz is not None) else float(fallback_f1_hz)
+    f_2f_hz = 2.0 * f_1f_hz
+    filter_hz = (
+        float(np.clip(round(f_1f_hz / 10.0, 2), AUTO_MIN_FILTER_HZ, AUTO_MAX_FILTER_HZ))
+        if mod_detected
+        else float(fallback_filter_hz)
+    )
+
+    profile: Dict[str, Any] = {
+        "detected": bool(mod_detected or ramp_detected),
+        "mod_detected": mod_detected,
+        "ramp_detected": ramp_detected,
+        "ramp_method": ramp_method,
+        "raw_mod_hz": raw_mod_hz,
+        "f_1f_hz": f_1f_hz,
+        "f_2f_hz": f_2f_hz,
+        "f_ramp_hz": ramp_hz,
+        "filter_hz": filter_hz,
+        "capture_span_s": capture_span_s,
+        "mod_snr_db": float(mod_snr),
+        "ramp_snr_db": float(ramp_snr),
+    }
+    if timing_log is not None:
+        timing_log.record(
+            "auto_freq_detect",
+            time.perf_counter() - t0,
+            harmonic="all",
+            status="ok" if profile["detected"] else "fallback",
+            details=_format_signal_profile(profile),
+        )
+    return profile
+
+
+class _InputFrequencyShiftMonitor:
+    """Watches live Input 1 frames (single mode) and flags persistent carrier OR ramp shifts."""
+
+    def __init__(
+        self,
+        confirm_frames: int = AUTO_SHIFT_CONFIRM_FRAMES,
+        cooldown_cycles: int = AUTO_REDETECT_COOLDOWN_CYCLES,
+    ) -> None:
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.cooldown_cycles = max(0, int(cooldown_cycles))
+        self.reset()
+
+    def reset(self, f_ramp_hz: Optional[float] = None) -> None:
+        self.ref_carrier_hz: Optional[float] = None
+        self.ref_ramp_hz: Optional[float] = f_ramp_hz
+        self.ref_flyback_count: Optional[int] = None
+        self._streak = 0
+        self._cooldown = self.cooldown_cycles
+
+    def observe(self, time_s: np.ndarray, input_v: np.ndarray) -> bool:
+        if self._cooldown > 0:
+            self._cooldown -= 1
+            return False
+        if len(time_s) < 64 or len(input_v) != len(time_s):
+            return False
+        dt = float(np.median(np.diff(time_s)))
+        if dt <= 0:
+            return False
+        fs = 1.0 / dt
+        df = fs / len(time_s)
+        lo_mod = max(300.0, 4.0 * (self.ref_ramp_hz or 25.0))
+        cur_carrier, c_snr = _estimate_dominant_peak_hz(
+            time_s, input_v, lo_mod, 0.45 * fs, detrend_ramp=True, min_snr_db=10.0
+        )
+        cur_ramp, _, ramp_method = _estimate_ramp_frequency_hz(time_s, input_v)
+        flybacks = _find_ramp_flyback_indices(time_s, input_v)
+        shifted = False
+        if cur_carrier is not None and c_snr >= 10.0:
+            if self.ref_carrier_hz is None:
+                self.ref_carrier_hz = cur_carrier
+            elif abs(cur_carrier - self.ref_carrier_hz) > max(120.0, 3.0 * df):
+                shifted = True
+
+        # Exact flyback-based ramp speedup detection (e.g., 10 Hz -> 20 Hz inside 100 ms frame)
+        if ramp_method == "flyback" and cur_ramp is not None and self.ref_ramp_hz is not None and self.ref_ramp_hz > 0:
+            if abs(cur_ramp - self.ref_ramp_hz) / self.ref_ramp_hz > 0.12:
+                shifted = True
+        elif cur_ramp is not None and self.ref_ramp_hz is not None and self.ref_ramp_hz > 0:
+            if abs(cur_ramp - self.ref_ramp_hz) / self.ref_ramp_hz > 0.15:
+                shifted = True
+
+        # Detect ramp slowdown where expected flyback disappears from the frame (e.g. 10 Hz -> 5 Hz)
+        if self.ref_flyback_count is None:
+            self.ref_flyback_count = len(flybacks)
+        elif self.ref_flyback_count >= 1 and len(flybacks) == 0 and float(np.ptp(input_v)) > 0.03:
+            shifted = True
+
+        if shifted:
+            self._streak += 1
+            if self._streak >= self.confirm_frames:
+                self._streak = 0
+                return True
+        else:
+            self._streak = 0
+        return False
 
 
 def _compute_peak_stats_mv(
@@ -583,6 +1027,7 @@ def _sync_from_existing_raw_window(
     csv_path: Path,
     average: AdaptiveEMATraceAverage,
     window: RollingUnaveragedWindow,
+    expected_span_s: float = CAPTURE_SPAN_S,
 ) -> int:
     """Hydrate rolling EMA average and unaveraged window from prior CSV frames on disk."""
     if not csv_path.exists() or csv_path.stat().st_size == 0:
@@ -618,7 +1063,7 @@ def _sync_from_existing_raw_window(
     for fid in keep_ids:
         samples = sorted(grouped[fid], key=lambda s: s[0])
         t_arr = np.asarray([s[5] for s in samples], dtype=float)
-        if not _timebase_matches(t_arr, CAPTURE_SPAN_S):
+        if not _timebase_matches(t_arr, expected_span_s):
             continue
         _, captured_at, harmonic, freq, acq_s, _, _ = samples[0]
         v_arr = np.asarray([s[6] for s in samples], dtype=float)
@@ -824,6 +1269,7 @@ def _configure_lockin(
     lockin: LockInAmp, timing_log: Optional[TimingLog] = None,
     lo_frequency_hz: float = SINE_FREQUENCY_HZ, configure_frontend: bool = True,
     harmonic_label: str = "", monitor_channels: int = 2, monitor1_source: str = "Input1",
+    filter_hz: float = LOCKIN_FILTER_HZ, capture_span_s: float = CAPTURE_SPAN_S,
 ) -> None:
     if configure_frontend:
         _timed(
@@ -832,7 +1278,7 @@ def _configure_lockin(
             harmonic=harmonic_label,
         )
     _timed(timing_log, "configure_demodulation", lambda: lockin.set_demodulation(mode="Internal", frequency=lo_frequency_hz, phase=LOCKIN_PHASE_DEG), harmonic=harmonic_label)
-    flt = _timed(timing_log, "configure_filter", lambda: lockin.set_filter(corner_frequency=LOCKIN_FILTER_HZ, slope=LOCKIN_FILTER_SLOPE), harmonic=harmonic_label)
+    flt = _timed(timing_log, "configure_filter", lambda: lockin.set_filter(corner_frequency=filter_hz, slope=LOCKIN_FILTER_SLOPE), harmonic=harmonic_label)
     _timed(timing_log, "configure_polar_mode", lambda: lockin.set_polar_mode(range=POLAR_RANGE), harmonic=harmonic_label)
     _timed(timing_log, "configure_outputs", lambda: lockin.set_outputs(main="R", aux="Theta"), harmonic=harmonic_label)
     _timed(timing_log, "configure_gain", lambda: lockin.set_gain(main=LOCKIN_MAIN_GAIN_DB, aux=0.0), harmonic=harmonic_label)
@@ -841,9 +1287,9 @@ def _configure_lockin(
         _timed(timing_log, "configure_monitor_2", lambda: lockin.set_monitor(2, "MainOutput"), harmonic=harmonic_label)
     _timed(
         timing_log, "configure_timebase",
-        lambda: lockin.set_timebase(0.0, CAPTURE_SPAN_S),
+        lambda: lockin.set_timebase(0.0, capture_span_s),
         harmonic=harmonic_label,
-        details=f"start_s=0.0; stop_s={CAPTURE_SPAN_S}; span_s={CAPTURE_SPAN_S}",
+        details=f"start_s=0.0; stop_s={capture_span_s}; span_s={capture_span_s}",
     )
     _timed(timing_log, "configure_trigger", lambda: lockin.set_trigger(mode="Auto", source="ProbeA", level=0.0), harmonic=harmonic_label)
     if timing_log:
@@ -877,6 +1323,57 @@ def _calibrate_near_peak_trigger(
                     continue
         _timed(timing_log, "set_near_peak_trigger", _apply, harmonic=label, details=f"level_v={level_v:.6g}; p90={p90:.6g}; max_v={max_v:.6g}")
     return level_v
+
+
+def _calibrate_dual_output_triggers(
+    lockin_1f: LockInAmp,
+    lockin_2f: LockInAmp,
+    timing_log: Optional[TimingLog] = None,
+    peak_fraction: float = 0.78,
+) -> Dict[str, float]:
+    """Hardware-lock each dual-mode slot near its own MainOutput peak rising edge.
+
+    Uses mode='Auto' so Moku:Go freezes cleanly on the peak when present, yet never
+    hangs for 60 s if the optical signal temporarily unlocks or drops flat.
+    """
+    levels: Dict[str, float] = {}
+    for label, inst in (("1f", lockin_1f), ("2f", lockin_2f)):
+        try:
+            raw = inst.get_data(wait_reacquire=True, timeout=GET_DATA_TIMEOUT_S)
+            _, y = _validate_single_monitor_frame(raw)
+            v_min = float(np.min(y))
+            v_max = float(np.max(y))
+            ptp = v_max - v_min
+        except Exception:
+            v_min, v_max, ptp = 0.0, 0.0, 0.0
+
+        if ptp >= 0.002 and -5.0 <= v_min and v_max <= 5.0:
+            lvl = float(np.clip(v_min + peak_fraction * ptp, -TRIGGER_CLAMP_V, TRIGGER_CLAMP_V))
+            hyst = float(np.clip(0.08 * ptp, 0.0005, 0.01))
+            details = f"level_v={lvl:.6g}; min_v={v_min:.6g}; max_v={v_max:.6g}; ptp_v={ptp:.6g}; mode=Auto"
+        else:
+            lvl = 0.0
+            hyst = 0.001
+            details = f"level_v=0.0; ptp_v={ptp:.6g}; fallback=flat_signal; mode=Auto"
+
+        def _apply(i: LockInAmp = inst, level_val: float = lvl, hyst_val: float = hyst, has_sig: bool = (ptp >= 0.002)) -> None:
+            if not has_sig:
+                i.set_trigger(mode="Auto", source="ProbeA", level=0.0)
+                return
+            for kwargs in (
+                {"type": "Edge", "source": "ProbeA", "level": level_val, "mode": "Auto", "edge": "Rising", "hysteresis": hyst_val},
+                {"type": "Edge", "source": "ProbeA", "level": level_val, "mode": "Auto", "edge": "Rising"},
+                {"mode": "Auto", "source": "ProbeA", "level": level_val},
+            ):
+                try:
+                    i.set_trigger(**kwargs)
+                    return
+                except TypeError:
+                    continue
+
+        _timed(timing_log, "set_dual_output_peak_trigger", _apply, harmonic=label, details=details)
+        levels[label] = lvl
+    return levels
 
 
 class _AsyncDiskWriter:
@@ -977,6 +1474,11 @@ class MokuSessionHolder:
         self.cal_trough_idx: int = 0
         self.ref_input_rolled: Optional[np.ndarray] = None
         self.cur_freq: float = SINE_FREQUENCY_HZ
+        self.f_1f_hz: float = SINE_FREQUENCY_HZ
+        self.f_2f_hz: float = 2.0 * SINE_FREQUENCY_HZ
+        self.f_ramp_hz: Optional[float] = None
+        self.filter_hz: float = LOCKIN_FILTER_HZ
+        self.capture_span_s: float = CAPTURE_SPAN_S
 
     def matches(self, ip_address: str, capture_mode: str) -> bool:
         with self._lock:
@@ -1003,6 +1505,11 @@ class MokuSessionHolder:
         cal_trough_idx: int,
         ref_input_rolled: Optional[np.ndarray],
         cur_freq: float,
+        f_1f_hz: float = SINE_FREQUENCY_HZ,
+        f_2f_hz: float = 2.0 * SINE_FREQUENCY_HZ,
+        f_ramp_hz: Optional[float] = None,
+        filter_hz: float = LOCKIN_FILTER_HZ,
+        capture_span_s: float = CAPTURE_SPAN_S,
     ) -> None:
         with self._lock:
             self.owner = owner
@@ -1015,12 +1522,48 @@ class MokuSessionHolder:
             self.cal_trough_idx = cal_trough_idx
             self.ref_input_rolled = ref_input_rolled
             self.cur_freq = cur_freq
+            self.f_1f_hz = f_1f_hz
+            self.f_2f_hz = f_2f_hz
+            self.f_ramp_hz = f_ramp_hz
+            self.filter_hz = filter_hz
+            self.capture_span_s = capture_span_s
 
     def update_freq(self, cur_freq: float) -> None:
         with self._lock:
             self.cur_freq = cur_freq
 
-    def release(self, timing_log: Optional[TimingLog] = None) -> Optional[BaseException]:
+    def update_profile(
+        self,
+        f_1f_hz: float,
+        f_2f_hz: float,
+        f_ramp_hz: Optional[float],
+        filter_hz: float,
+        capture_span_s: float,
+        cur_freq: float,
+        cal_input_t: Optional[np.ndarray] = None,
+        cal_input_v: Optional[np.ndarray] = None,
+        cal_trough_idx: Optional[int] = None,
+        ref_input_rolled: Optional[np.ndarray] = None,
+    ) -> None:
+        with self._lock:
+            self.f_1f_hz = f_1f_hz
+            self.f_2f_hz = f_2f_hz
+            self.f_ramp_hz = f_ramp_hz
+            self.filter_hz = filter_hz
+            self.capture_span_s = capture_span_s
+            self.cur_freq = cur_freq
+            if cal_input_t is not None:
+                self.cal_input_t = cal_input_t
+            if cal_input_v is not None:
+                self.cal_input_v = cal_input_v
+            if cal_trough_idx is not None:
+                self.cal_trough_idx = cal_trough_idx
+            if ref_input_rolled is not None:
+                self.ref_input_rolled = ref_input_rolled
+
+    def release(
+        self, timing_log: Optional[TimingLog] = None, skip_rpc: bool = False
+    ) -> Optional[BaseException]:
         with self._lock:
             owner = self.owner
             self.owner = None
@@ -1033,8 +1576,21 @@ class MokuSessionHolder:
             self.cal_trough_idx = 0
             self.ref_input_rolled = None
             self.cur_freq = SINE_FREQUENCY_HZ
-        if owner is None:
+            self.f_1f_hz = SINE_FREQUENCY_HZ
+            self.f_2f_hz = 2.0 * SINE_FREQUENCY_HZ
+            self.f_ramp_hz = None
+            self.filter_hz = LOCKIN_FILTER_HZ
+            self.capture_span_s = CAPTURE_SPAN_S
+        if owner is None or skip_rpc:
             return None
+        try:
+            # Cap release socket timeout so closing the GUI never hangs 15 s on a dead cable.
+            if hasattr(owner, "set_connect_timeout"):
+                owner.set_connect_timeout(2.0)
+            if hasattr(owner, "set_read_timeout"):
+                owner.set_read_timeout(2.0)
+        except Exception:
+            pass
         try:
             if timing_log is not None:
                 _timed(timing_log, "release_lockin_ownership", owner.relinquish_ownership)
@@ -1042,7 +1598,10 @@ class MokuSessionHolder:
                 owner.relinquish_ownership()
             return None
         except Exception as exc:
-            _log_err("relinquish", exc)
+            if _is_link_drop_error(exc):
+                print(f"[relinquish] {_friendly_moku_error(exc)}", file=sys.stderr, flush=True)
+            else:
+                _log_err("relinquish", exc)
             return exc
 
 
@@ -1059,10 +1618,12 @@ def run_capture(
     ema_jump_sigma: float = EMA_JUMP_SIGMA,
     capture_mode: str = DEFAULT_CAPTURE_MODE,
     roll_to_trough: bool = True,
+    auto_detect: bool = AUTO_DETECT_DEFAULT,
     timing_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     frame_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     session_holder: Optional[MokuSessionHolder] = None,
     state_callback: Optional[Callable[[str, str], None]] = None,
+    profile_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> None:
     if capture_mode not in CAPTURE_MODES:
         raise ValueError(f"capture_mode must be one of {CAPTURE_MODES}.")
@@ -1086,8 +1647,14 @@ def run_capture(
     win_cap = min(max(1, average_window), MAX_WINDOW_FRAMES)
     windows = {h: RollingUnaveragedWindow(win_cap) for h in ("1f", "2f")}
     win_paths = {h: raw_dir / f"{h}_100_frames.csv" for h in ("1f", "2f")}
+    active_f1_hz = SINE_FREQUENCY_HZ
+    active_f2_hz = 2.0 * SINE_FREQUENCY_HZ
+    active_ramp_hz: Optional[float] = None
+    active_filter_hz = LOCKIN_FILTER_HZ
+    active_span_s = CAPTURE_SPAN_S
+    active_harmonics: Tuple[Tuple[str, float], ...] = (("1f", active_f1_hz), ("2f", active_f2_hz))
     last_ids = [
-        _sync_from_existing_raw_window(win_paths[h], avgs[h], windows[h])
+        _sync_from_existing_raw_window(win_paths[h], avgs[h], windows[h], expected_span_s=active_span_s)
         for h in ("1f", "2f")
     ]
     writer = _AsyncDiskWriter(universal_root, timing_log, saved_folders, windows, win_paths, window_write_every)
@@ -1097,11 +1664,106 @@ def run_capture(
     cal_input_v: Optional[np.ndarray] = None
     cal_trough_idx: int = 0
     ref_input_rolled: Optional[np.ndarray] = None
-    cur_freq = SINE_FREQUENCY_HZ
+    cur_freq = active_f1_hz
+    shift_monitor = _InputFrequencyShiftMonitor()
 
     def _emit_state(kind: str, text: str) -> None:
         if state_callback is not None:
             state_callback(kind, text)
+
+    def _emit_profile(prof: Dict[str, Any]) -> None:
+        if profile_callback is not None:
+            profile_callback(prof)
+
+    def _apply_detected_profile(
+        prof: Dict[str, Any],
+        reconfigure_hw: bool,
+        recalibrate_trigger: bool,
+        reset_avgs: bool,
+    ) -> None:
+        nonlocal active_f1_hz, active_f2_hz, active_ramp_hz, active_filter_hz, active_span_s
+        nonlocal active_harmonics, cur_freq, cal_input_t, cal_input_v, cal_trough_idx, ref_input_rolled
+
+        new_f1 = float(prof["f_1f_hz"])
+        new_f2 = float(prof["f_2f_hz"])
+        new_ramp = prof.get("f_ramp_hz")
+        new_flt = float(prof["filter_hz"])
+        new_span = float(prof["capture_span_s"])
+
+        changed_f1 = abs(new_f1 - active_f1_hz) > max(1.0, 0.002 * active_f1_hz)
+        changed_flt = abs(new_flt - active_filter_hz) > max(1.0, 0.01 * active_filter_hz)
+        changed_span = abs(new_span - active_span_s) > max(0.0005, 0.02 * active_span_s)
+
+        active_f1_hz = new_f1
+        active_f2_hz = new_f2
+        active_ramp_hz = new_ramp
+        active_filter_hz = new_flt
+        active_span_s = new_span
+        active_harmonics = (("1f", active_f1_hz), ("2f", active_f2_hz))
+
+        if reconfigure_hw and lockin_1f is not None:
+            if capture_mode == "dual" and lockin_2f is not None:
+                if changed_f1 or cur_freq != active_f1_hz:
+                    lockin_1f.set_demodulation(mode="Internal", frequency=active_f1_hz, phase=LOCKIN_PHASE_DEG)
+                    lockin_2f.set_demodulation(mode="Internal", frequency=active_f2_hz, phase=LOCKIN_PHASE_DEG)
+                    cur_freq = active_f1_hz
+                if changed_flt:
+                    lockin_1f.set_filter(corner_frequency=active_filter_hz, slope=LOCKIN_FILTER_SLOPE)
+                    lockin_2f.set_filter(corner_frequency=active_filter_hz, slope=LOCKIN_FILTER_SLOPE)
+                if changed_span or recalibrate_trigger:
+                    lockin_1f.set_timebase(0.0, active_span_s)
+                    lockin_2f.set_timebase(0.0, active_span_s)
+            else:
+                if changed_f1 or cur_freq != active_f1_hz:
+                    lockin_1f.set_demodulation(mode="Internal", frequency=active_f1_hz, phase=LOCKIN_PHASE_DEG)
+                    cur_freq = active_f1_hz
+                if changed_flt:
+                    lockin_1f.set_filter(corner_frequency=active_filter_hz, slope=LOCKIN_FILTER_SLOPE)
+                if changed_span or recalibrate_trigger:
+                    lockin_1f.set_timebase(0.0, active_span_s)
+
+        if recalibrate_trigger and lockin_1f is not None:
+            cal_frames = []
+            cal_times = []
+            for idx in range(TRIGGER_CALIBRATION_FRAMES):
+                raw_cal = lockin_1f.get_data(wait_reacquire=True, timeout=GET_DATA_TIMEOUT_S)
+                t_cal, v_cal = _validate_single_monitor_frame(raw_cal) if capture_mode == "dual" else _validate_monitor_frame(raw_cal)[:2]
+                cal_times.append(t_cal)
+                cal_frames.append(v_cal)
+                timing_log.record("trigger_calibration_acquisition", 0.0, harmonic="calibration", frame_id=idx + 1)
+            cal_input_t = cal_times[-1].copy()
+            cal_input_v = cal_frames[-1].copy()
+            cal_trough_idx = _find_ramp_trough_index(cal_input_v)
+            ref_input_rolled = np.roll(cal_input_v, -cal_trough_idx)
+            if capture_mode == "dual" and lockin_2f is not None:
+                lockin_1f.set_monitor(1, "MainOutput")
+                lockin_1f.set_trigger(mode="Auto", source="ProbeA", level=0.0)
+                lockin_2f.set_trigger(mode="Auto", source="ProbeA", level=0.0)
+                trig_lvls = _calibrate_dual_output_triggers(lockin_1f, lockin_2f, timing_log)
+                prof["trigger_note"] = f"1f {trig_lvls['1f']*1e3:.1f} mV · 2f {trig_lvls['2f']*1e3:.1f} mV"
+            else:
+                in_lvl = _calibrate_near_peak_trigger(cal_frames, [("input", lockin_1f)], timing_log)
+                lockin_1f.get_data(wait_reacquire=True, timeout=GET_DATA_TIMEOUT_S)
+                prof["trigger_note"] = f"Input1 {in_lvl:.2f} V (Normal)"
+
+        if reset_avgs or changed_f1 or changed_span:
+            for h in ("1f", "2f"):
+                avgs[h].reset()
+        shift_monitor.reset(f_ramp_hz=active_ramp_hz)
+        if session_holder is not None:
+            session_holder.update_profile(
+                f_1f_hz=active_f1_hz,
+                f_2f_hz=active_f2_hz,
+                f_ramp_hz=active_ramp_hz,
+                filter_hz=active_filter_hz,
+                capture_span_s=active_span_s,
+                cur_freq=cur_freq,
+                cal_input_t=cal_input_t,
+                cal_input_v=cal_input_v,
+                cal_trough_idx=cal_trough_idx,
+                ref_input_rolled=ref_input_rolled,
+            )
+        _emit_profile(prof)
 
     def _acquire_one(
         inst: LockInAmp, h: str, fhz: float, wait_reacquire: bool = True
@@ -1129,6 +1791,7 @@ def run_capture(
         )
         return fhz, acq, ca, ref_t, inv, mv
 
+    link_dropped = False
     try:
         if session_holder is not None and session_holder.matches(ip_address, capture_mode):
             owner = session_holder.owner
@@ -1139,8 +1802,27 @@ def run_capture(
             cal_trough_idx = session_holder.cal_trough_idx
             ref_input_rolled = session_holder.ref_input_rolled
             cur_freq = session_holder.cur_freq
+            active_f1_hz = session_holder.f_1f_hz
+            active_f2_hz = session_holder.f_2f_hz
+            active_ramp_hz = session_holder.f_ramp_hz
+            active_filter_hz = session_holder.filter_hz
+            active_span_s = session_holder.capture_span_s
+            active_harmonics = (("1f", active_f1_hz), ("2f", active_f2_hz))
             reused_session = True
             timing_log.record("reuse_warm_session", 0.0, details=f"mode={capture_mode}")
+            if auto_detect:
+                if capture_mode == "dual" and lockin_2f is not None:
+                    lockin_1f.set_monitor(1, "Input1")
+                prof = _detect_input_signal_profile(
+                    lockin_1f, capture_mode=capture_mode, timing_log=timing_log,
+                    fallback_f1_hz=active_f1_hz, fallback_span_s=active_span_s, fallback_filter_hz=active_filter_hz,
+                )
+                need_recal = (
+                    abs(float(prof["capture_span_s"]) - active_span_s) > max(0.0005, 0.02 * active_span_s)
+                    or (capture_mode == "dual")
+                )
+                _apply_detected_profile(prof, reconfigure_hw=True, recalibrate_trigger=need_recal, reset_avgs=False)
+            shift_monitor.reset(f_ramp_hz=active_ramp_hz)
             _emit_state("acquiring", f"Acquiring · {capture_mode} (warm session)")
         else:
             if session_holder is not None:
@@ -1157,8 +1839,20 @@ def run_capture(
                 lockin_2f = _timed(timing_log, "deploy_lockin_2f", lambda: mim.set_instrument(2, LockInAmp), harmonic="2f")
                 _timed(timing_log, "configure_mim_connections", lambda: mim.set_connections(connections=[{"source": "Input1", "destination": "Slot1InA"}, {"source": "Input1", "destination": "Slot2InA"}]))
                 _timed(timing_log, "configure_frontend", lambda: mim.set_frontend(channel=1, coupling=INPUT_COUPLING, impedance=INPUT_IMPEDANCE, attenuation=INPUT_ATTENUATION))
-                _configure_lockin(lockin_1f, timing_log, HARMONICS[0][1], False, "1f", 1, "Input1")
-                _configure_lockin(lockin_2f, timing_log, HARMONICS[1][1], False, "2f", 1, "MainOutput")
+                if auto_detect:
+                    # Route Slot 1 monitor to Input 1 first so we can auto-detect true unaliased carrier & ramp
+                    lockin_1f.set_monitor(1, "Input1")
+                    prof = _detect_input_signal_profile(lockin_1f, capture_mode="dual", timing_log=timing_log)
+                    active_f1_hz = float(prof["f_1f_hz"])
+                    active_f2_hz = float(prof["f_2f_hz"])
+                    active_ramp_hz = prof.get("f_ramp_hz")
+                    active_filter_hz = float(prof["filter_hz"])
+                    active_span_s = float(prof["capture_span_s"])
+                    active_harmonics = (("1f", active_f1_hz), ("2f", active_f2_hz))
+                    cur_freq = active_f1_hz
+                    _emit_profile(prof)
+                _configure_lockin(lockin_1f, timing_log, active_f1_hz, False, "1f", 1, "Input1", active_filter_hz, active_span_s)
+                _configure_lockin(lockin_2f, timing_log, active_f2_hz, False, "2f", 1, "MainOutput", active_filter_hz, active_span_s)
             else:
                 lockin_1f = _timed(
                     timing_log,
@@ -1167,7 +1861,33 @@ def run_capture(
                 )
                 lockin_2f = None
                 owner = lockin_1f
-                _configure_lockin(lockin_1f, timing_log)
+                if auto_detect:
+                    # Configure frontend & monitor first so Input 1 probes reflect real coupling/attenuation
+                    _timed(
+                        timing_log, "configure_input_frontend",
+                        lambda: lockin_1f.set_frontend(channel=1, coupling=INPUT_COUPLING, impedance=INPUT_IMPEDANCE, attenuation=INPUT_ATTENUATION),
+                    )
+                    lockin_1f.set_monitor(1, "Input1")
+                    lockin_1f.set_monitor(2, "MainOutput")
+                    prof = _detect_input_signal_profile(lockin_1f, capture_mode="single", timing_log=timing_log)
+                    active_f1_hz = float(prof["f_1f_hz"])
+                    active_f2_hz = float(prof["f_2f_hz"])
+                    active_ramp_hz = prof.get("f_ramp_hz")
+                    active_filter_hz = float(prof["filter_hz"])
+                    active_span_s = float(prof["capture_span_s"])
+                    active_harmonics = (("1f", active_f1_hz), ("2f", active_f2_hz))
+                    cur_freq = active_f1_hz
+                    _emit_profile(prof)
+                    _configure_lockin(lockin_1f, timing_log, active_f1_hz, False, "", 2, "Input1", active_filter_hz, active_span_s)
+                else:
+                    _configure_lockin(lockin_1f, timing_log, active_f1_hz, True, "", 2, "Input1", active_filter_hz, active_span_s)
+
+            # Re-hydrate EMA/window only if active_span_s differs from the default pre-loaded span
+            if abs(active_span_s - CAPTURE_SPAN_S) > max(0.0005, 0.02 * CAPTURE_SPAN_S):
+                for h in ("1f", "2f"):
+                    avgs[h].reset()
+                    windows[h].entries.clear()
+                    _sync_from_existing_raw_window(win_paths[h], avgs[h], windows[h], expected_span_s=active_span_s)
 
             cal_frames = []
             cal_times = []
@@ -1184,8 +1904,8 @@ def run_capture(
 
             if capture_mode == "dual" and lockin_2f is not None:
                 # MIM slots expose only 1 monitor channel (ProbeA). Once switched to MainOutput,
-                # an Input1 Normal trigger level can never fire and causes a 60 s timeout.
-                # Keep ProbeA trigger in Auto mode and phase-align live 1f/2f frames in software.
+                # calibrate an Auto rising-edge trigger near each slot's own MainOutput peak so
+                # the waveform stays hardware-locked without ever risking a 60 s Normal timeout.
                 _timed(
                     timing_log,
                     "configure_dual_auto_trigger",
@@ -1197,12 +1917,24 @@ def run_capture(
                     harmonic="all",
                     details=f"cal_input_peak_v={float(np.max(np.concatenate(cal_frames))):.6g}; reason=single_monitor_slot",
                 )
-                lockin_1f.get_data(wait_reacquire=True, timeout=GET_DATA_TIMEOUT_S)
-                lockin_2f.get_data(wait_reacquire=True, timeout=GET_DATA_TIMEOUT_S)
+                trig_lvls = _calibrate_dual_output_triggers(lockin_1f, lockin_2f, timing_log)
+                _emit_profile({
+                    "detected": True, "mod_detected": True, "ramp_detected": active_ramp_hz is not None,
+                    "f_1f_hz": active_f1_hz, "f_2f_hz": active_f2_hz, "f_ramp_hz": active_ramp_hz,
+                    "filter_hz": active_filter_hz, "capture_span_s": active_span_s,
+                    "trigger_note": f"1f {trig_lvls['1f']*1e3:.1f} mV · 2f {trig_lvls['2f']*1e3:.1f} mV",
+                })
             else:
-                _calibrate_near_peak_trigger(cal_frames, [("input", lockin_1f)], timing_log)
+                in_lvl = _calibrate_near_peak_trigger(cal_frames, [("input", lockin_1f)], timing_log)
                 lockin_1f.get_data(wait_reacquire=True, timeout=GET_DATA_TIMEOUT_S)
+                _emit_profile({
+                    "detected": True, "mod_detected": True, "ramp_detected": active_ramp_hz is not None,
+                    "f_1f_hz": active_f1_hz, "f_2f_hz": active_f2_hz, "f_ramp_hz": active_ramp_hz,
+                    "filter_hz": active_filter_hz, "capture_span_s": active_span_s,
+                    "trigger_note": f"Input1 {in_lvl:.2f} V (Normal)",
+                })
 
+            shift_monitor.reset(f_ramp_hz=active_ramp_hz)
             if session_holder is not None:
                 session_holder.store(
                     owner=owner,
@@ -1215,6 +1947,11 @@ def run_capture(
                     cal_trough_idx=cal_trough_idx,
                     ref_input_rolled=ref_input_rolled,
                     cur_freq=cur_freq,
+                    f_1f_hz=active_f1_hz,
+                    f_2f_hz=active_f2_hz,
+                    f_ramp_hz=active_ramp_hz,
+                    filter_hz=active_filter_hz,
+                    capture_span_s=active_span_s,
                 )
             _emit_state("acquiring", f"Acquiring · {capture_mode}")
 
@@ -1222,14 +1959,14 @@ def run_capture(
             results: Dict[str, Tuple[float, float, str, np.ndarray, np.ndarray, np.ndarray]] = {}
             if capture_mode == "dual" and lockin_2f is not None:
                 def _fetch_dual_pair() -> None:
-                    results["1f"] = _acquire_one(lockin_1f, HARMONICS[0][0], HARMONICS[0][1], wait_reacquire=True)
+                    results["1f"] = _acquire_one(lockin_1f, active_harmonics[0][0], active_harmonics[0][1], wait_reacquire=True)
                     if stop_event.is_set():
                         return
-                    results["2f"] = _acquire_one(lockin_2f, HARMONICS[1][0], HARMONICS[1][1], wait_reacquire=True)
+                    results["2f"] = _acquire_one(lockin_2f, active_harmonics[1][0], active_harmonics[1][1], wait_reacquire=True)
 
                 _timed(timing_log, "cycle_parallel_acquisition", _fetch_dual_pair, harmonic="all", frame_id=cycle_count + 1)
             else:
-                order = HARMONICS if session_cycles % 2 == 0 else tuple(reversed(HARMONICS))
+                order = active_harmonics if session_cycles % 2 == 0 else tuple(reversed(active_harmonics))
                 for h, fhz in order:
                     if stop_event.is_set():
                         break
@@ -1252,11 +1989,51 @@ def run_capture(
                             frame_id=cycle_count + 1,
                         )
                     results[h] = _acquire_one(lockin_1f, h, fhz, wait_reacquire=True)
-            if stop_event.is_set() or len(results) != len(HARMONICS):
+            if stop_event.is_set() or len(results) != len(active_harmonics):
                 break
 
             f1, acq1, ca1, t1, in1, mv1 = results["1f"]
             f2, acq2, ca2, t2, in2, mv2 = results["2f"]
+
+            # Live automatic re-detection when external ramp/carrier changes mid-run
+            if auto_detect and capture_mode == "single" and shift_monitor.observe(t1, in1):
+                new_prof = _detect_input_signal_profile(
+                    lockin_1f, capture_mode="single", timing_log=timing_log,
+                    fallback_f1_hz=active_f1_hz, fallback_span_s=active_span_s, fallback_filter_hz=active_filter_hz,
+                )
+                changed = (
+                    abs(float(new_prof["f_1f_hz"]) - active_f1_hz) > max(1.0, 0.002 * active_f1_hz)
+                    or abs(float(new_prof["capture_span_s"]) - active_span_s) > max(0.0005, 0.02 * active_span_s)
+                )
+                if changed:
+                    _apply_detected_profile(new_prof, reconfigure_hw=True, recalibrate_trigger=True, reset_avgs=True)
+                    continue
+                # Restore trigger after probe even when nothing changed (timebase already restored)
+                _apply_detected_profile(new_prof, reconfigure_hw=False, recalibrate_trigger=True, reset_avgs=False)
+                shift_monitor.reset(f_ramp_hz=active_ramp_hz)
+            elif (
+                auto_detect
+                and capture_mode == "dual"
+                and lockin_2f is not None
+                and session_cycles > 0
+                and session_cycles % AUTO_DUAL_RAMP_CHECK_CYCLES == 0
+            ):
+                # Dual MIM uses ProbeA for MainOutput; periodically peek at Input1 to catch
+                # external waveform-generator ramp or carrier knob changes automatically.
+                lockin_1f.set_monitor(1, "Input1")
+                new_prof = _detect_input_signal_profile(
+                    lockin_1f, capture_mode="dual", timing_log=timing_log,
+                    fallback_f1_hz=active_f1_hz, fallback_span_s=active_span_s, fallback_filter_hz=active_filter_hz,
+                )
+                changed = (
+                    abs(float(new_prof["f_1f_hz"]) - active_f1_hz) > max(1.0, 0.002 * active_f1_hz)
+                    or abs(float(new_prof["capture_span_s"]) - active_span_s) > max(0.0005, 0.02 * active_span_s)
+                )
+                _apply_detected_profile(
+                    new_prof, reconfigure_hw=changed, recalibrate_trigger=True, reset_avgs=changed
+                )
+                if changed:
+                    continue
             used_trough = 0
             if roll_to_trough:
                 if capture_mode == "dual":
@@ -1325,6 +2102,7 @@ def run_capture(
                     "1f_ema_triggered": avgs["1f"].last_triggered, "2f_ema_triggered": avgs["2f"].last_triggered,
                     "ema_alpha": ema_alpha, "capture_mode": capture_mode,
                     "1f_freq_hz": results["1f"][0], "2f_freq_hz": results["2f"][0],
+                    "ramp_freq_hz": active_ramp_hz, "span_ms": active_span_s * 1000.0,
                     "avg_window": meta["1f"][1], "trough_idx": used_trough, "source": "live",
                 })
             if max_valid_cycles is not None and session_cycles >= max_valid_cycles:
@@ -1333,7 +2111,11 @@ def run_capture(
         status = "completed"
     except Exception as exc:
         status, details = "failed", f"{type(exc).__name__}: {exc}"
-        _log_err("capture", exc)
+        link_dropped = _is_link_drop_error(exc)
+        if link_dropped:
+            print(f"[capture] {_friendly_moku_error(exc)}", file=sys.stderr, flush=True)
+        else:
+            _log_err("capture", exc)
         raise
     finally:
         werr = writer.close(flush_windows=session_cycles > 0)
@@ -1344,11 +2126,11 @@ def run_capture(
             session_holder.update_freq(cur_freq)
             _emit_state("connected", f"Connected · {capture_mode} (warm)")
         elif session_holder is not None:
-            r_err = session_holder.release(timing_log)
+            r_err = session_holder.release(timing_log, skip_rpc=link_dropped)
             if r_err is not None and status != "failed":
                 status, details = "failed", f"Failed to release Lock-In ownership: {type(r_err).__name__}: {r_err}"
             _emit_state("disconnected", "Disconnected")
-        elif owner is not None:
+        elif owner is not None and not link_dropped:
             try:
                 _timed(timing_log, "release_lockin_ownership", owner.relinquish_ownership)
             except Exception as exc:
@@ -1376,6 +2158,7 @@ def launch_gui(
     capture_mode: str = DEFAULT_CAPTURE_MODE,
     roll_to_trough: bool = True,
     display_offset_ms: float = DEFAULT_DISPLAY_OFFSET_MS,
+    auto_detect: bool = AUTO_DETECT_DEFAULT,
 ) -> None:
     import tkinter as tk
     from tkinter import ttk
@@ -1394,8 +2177,8 @@ def launch_gui(
         except Exception:
             pass
     root.title(APP_TITLE)
-    root.geometry("1320x850")
-    root.minsize(1080, 660)
+    root.geometry("1400x850")
+    root.minsize(1160, 660)
     root.configure(bg="#090F1D")
 
     header_icon_img = None
@@ -1500,18 +2283,21 @@ def launch_gui(
 
     ttk.Label(ctrl_card, text="Moku IP", style="Dark.TLabel").pack(side=tk.LEFT)
     ip_var = tk.StringVar(value=ip_address)
-    ttk.Entry(ctrl_card, textvariable=ip_var, width=14, style="Dark.TEntry").pack(side=tk.LEFT, padx=(5, 10))
+    ttk.Entry(ctrl_card, textvariable=ip_var, width=13, style="Dark.TEntry").pack(side=tk.LEFT, padx=(4, 8))
 
     ttk.Label(ctrl_card, text="Mode", style="Dark.TLabel").pack(side=tk.LEFT)
     mode_var = tk.StringVar(value=capture_mode if capture_mode in CAPTURE_MODES else DEFAULT_CAPTURE_MODE)
-    ttk.Combobox(ctrl_card, textvariable=mode_var, values=list(CAPTURE_MODES), state="readonly", width=7, style="Dark.TCombobox").pack(side=tk.LEFT, padx=(5, 10))
+    ttk.Combobox(ctrl_card, textvariable=mode_var, values=list(CAPTURE_MODES), state="readonly", width=6, style="Dark.TCombobox").pack(side=tk.LEFT, padx=(4, 8))
 
     ttk.Label(ctrl_card, text="EMA α", style="Dark.TLabel").pack(side=tk.LEFT)
     ema_alpha_var = tk.StringVar(value=f"{ema_alpha:.2f}")
-    ttk.Spinbox(ctrl_card, from_=0.01, to=1.00, increment=0.01, textvariable=ema_alpha_var, width=5, style="Dark.TSpinbox").pack(side=tk.LEFT, padx=(5, 10))
+    ttk.Spinbox(ctrl_card, from_=0.01, to=1.00, increment=0.01, textvariable=ema_alpha_var, width=5, style="Dark.TSpinbox").pack(side=tk.LEFT, padx=(4, 8))
 
     roll_var = tk.BooleanVar(value=roll_to_trough)
-    ttk.Checkbutton(ctrl_card, text="Roll to Trough", variable=roll_var, style="Dark.TCheckbutton").pack(side=tk.LEFT, padx=(0, 2))
+    ttk.Checkbutton(ctrl_card, text="Roll to Trough", variable=roll_var, style="Dark.TCheckbutton").pack(side=tk.LEFT, padx=(0, 6))
+
+    auto_var = tk.BooleanVar(value=auto_detect)
+    ttk.Checkbutton(ctrl_card, text="Auto Freq", variable=auto_var, style="Dark.TCheckbutton").pack(side=tk.LEFT, padx=(0, 2))
 
     actions = tk.Frame(toolbar, bg="#090F1D")
     actions.pack(side=tk.LEFT, padx=(10, 0))
@@ -1534,18 +2320,45 @@ def launch_gui(
     )
     ttk.Label(toolbar, textvariable=cycle_badge_var, style="Badge.TLabel").pack(side=tk.RIGHT)
 
-    # ── Row 3: Slim Status Strip ─────────────────────────────────────────────
+    # ── Row 3: Live Signal Telemetry & Status Strip ──────────────────────────
     status_bar = tk.Frame(root, bg="#0F172A", highlightthickness=1, highlightbackground="#1E293B")
     status_bar.pack(fill=tk.X, padx=10, pady=(0, 6))
     status_dot = tk.Label(status_bar, text="●", bg="#0F172A", fg="#38BDF8", font=("Segoe UI", 9))
-    status_dot.pack(side=tk.LEFT, padx=(10, 4), pady=3)
+    status_dot.pack(side=tk.LEFT, padx=(10, 4), pady=4)
     status_var = tk.StringVar(
         value=(
-            f"Cached ({latest_payload.get('folder')}) · Shared trough roll · {display_root}"
-            if latest_payload else f"Ready · Shared trough roll · {display_root}"
+            f"Cached ({latest_payload.get('folder')}) · {display_root}"
+            if latest_payload else f"Ready · Auto Freq active · {display_root}"
         )
     )
-    tk.Label(status_bar, textvariable=status_var, anchor="w", bg="#0F172A", fg="#94A3B8", font=("Consolas", 9), pady=3).pack(side=tk.LEFT, fill=tk.X, expand=True)
+    tk.Label(status_bar, textvariable=status_var, anchor="w", bg="#0F172A", fg="#94A3B8", font=("Consolas", 9), pady=4).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    # Always-visible live auto-detected frequency & trigger badges (flash green on change)
+    sig_strip = tk.Frame(status_bar, bg="#0F172A", padx=6, pady=2)
+    sig_strip.pack(side=tk.RIGHT)
+    sig_vars = {
+        "ramp": tk.StringVar(value="RAMP --"),
+        "f1": tk.StringVar(value=f"1f {_format_freq_label(SINE_FREQUENCY_HZ)}"),
+        "f2": tk.StringVar(value=f"2f {_format_freq_label(2.0 * SINE_FREQUENCY_HZ)}"),
+        "lpf": tk.StringVar(value=f"LPF {_format_freq_label(LOCKIN_FILTER_HZ)}"),
+        "span": tk.StringVar(value=f"SPAN {CAPTURE_SPAN_MS:.0f} ms"),
+        "trig": tk.StringVar(value="TRIG --"),
+    }
+    sig_labels: Dict[str, tk.Label] = {}
+    sig_colors = {
+        "ramp": "#38BDF8", "f1": "#34D399", "f2": "#FBBF24",
+        "lpf": "#CBD5E1", "span": "#CBD5E1", "trig": "#F472B6",
+    }
+    for k in ("ramp", "f1", "f2", "lpf", "span", "trig"):
+        lbl_w = tk.Label(
+            sig_strip, textvariable=sig_vars[k], font=("Consolas", 8, "bold"),
+            bg="#090F1D", fg=sig_colors[k], highlightthickness=1, highlightbackground="#334155",
+            padx=7, pady=2,
+        )
+        lbl_w.pack(side=tk.LEFT, padx=(4, 0))
+        sig_labels[k] = lbl_w
+    prev_profile_vals: Dict[str, str] = {}
+    flash_until: Dict[str, float] = {}
 
     fig = Figure(figsize=(12.6, 6.8), dpi=100, facecolor="#090F1D")
     gs = fig.add_gridspec(3, 2, left=0.075, right=0.982, top=0.935, bottom=0.08, hspace=0.50, wspace=0.16)
@@ -1777,12 +2590,13 @@ def launch_gui(
             status_var.set(f"Mode must be one of {CAPTURE_MODES}.")
             return
         use_roll = bool(roll_var.get())
+        use_auto = bool(auto_var.get())
         stop_event.clear()
         start_btn.config(state=tk.DISABLED)
         stop_btn.config(state=tk.NORMAL)
         disconnect_btn.config(state=tk.DISABLED)
         task_id = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S_%f")
-        trigger_note = "Input1 peak trigger" if mode == "single" else "Auto trigger + xcorr align"
+        trigger_note = "Auto Freq" if use_auto else ("Input1 peak trigger" if mode == "single" else "Auto trigger + xcorr align")
         warm = session_holder.matches(addr, mode)
         _apply_conn_pill("acquiring" if warm else "connecting", f"{'Acquiring' if warm else 'Connecting'} · {mode}")
         status_var.set(
@@ -1803,15 +2617,22 @@ def launch_gui(
                     ema_jump_sigma=ema_jump_sigma,
                     capture_mode=mode,
                     roll_to_trough=use_roll,
+                    auto_detect=use_auto,
                     frame_callback=on_frame,
                     session_holder=session_holder,
                     state_callback=lambda k, t: ui_events.put(("conn", (k, t))),
+                    profile_callback=lambda prof: ui_events.put(("profile", (prof, mode))),
                 )
                 ui_events.put(("status", f"Stopped (session warm for instant restart) · {display_root}"))
             except Exception as exc:
-                _log_err("gui-worker", exc)
-                ui_events.put(("conn", ("error", "Error")))
-                ui_events.put(("status", f"Error · {type(exc).__name__}: {exc}"))
+                friendly = _friendly_moku_error(exc)
+                if _is_link_drop_error(exc):
+                    ui_events.put(("conn", ("error", "Link lost")))
+                    ui_events.put(("status", f"Error · {friendly}"))
+                else:
+                    _log_err("gui-worker", exc)
+                    ui_events.put(("conn", ("error", "Error")))
+                    ui_events.put(("status", f"Error · {friendly}"))
             finally:
                 ui_events.put(("finished", None))
 
@@ -1894,9 +2715,15 @@ def launch_gui(
                 pk, tpk = _compute_peak_stats_mv(t_arr, y_mv)
                 fhz = float(snap.get(f"{p['harmonic']}_freq_hz", p["default_freq"]))
                 lbl = "INPUT (CAL REF)" if (key == "input" and snap.get("capture_mode") == "dual") else key.replace("_", " ").upper()
+                if key == "input":
+                    r_hz = snap.get("ramp_freq_hz")
+                    r_str = f"{float(r_hz):.1f} Hz" if r_hz else "--"
+                    freq_part = f"Ramp: {r_str}  |  Mod: {_format_freq_label(fhz)}"
+                else:
+                    freq_part = f"Freq: {_format_freq_label(fhz)}"
                 title = (
-                    f"{lbl}  |  Peak: {pk:.2f} mV  |  t_peak: {tpk:.2f} ms  |  Freq: {_format_freq_label(fhz)}"
-                    if pk is not None else f"{lbl}  |  Peak: -- mV  |  t_peak: -- ms  |  Freq: {_format_freq_label(fhz)}"
+                    f"{lbl}  |  Peak: {pk:.2f} mV  |  t_peak: {tpk:.2f} ms  |  {freq_part}"
+                    if pk is not None else f"{lbl}  |  Peak: -- mV  |  t_peak: -- ms  |  {freq_part}"
                 )
                 if title != p["last_title"]:
                     p["title"].set_text(title)
@@ -1966,6 +2793,32 @@ def launch_gui(
                 break
             if kind == "status":
                 status_var.set(str(val))
+            elif kind == "profile":
+                prof, p_mode = val
+                now_p = time.perf_counter()
+                r_hz = prof.get("f_ramp_hz")
+                new_vals = {
+                    "ramp": f"RAMP {float(r_hz):.1f} Hz" if r_hz else "RAMP --",
+                    "f1": f"1f {_format_freq_label(float(prof['f_1f_hz']))}",
+                    "f2": f"2f {_format_freq_label(float(prof['f_2f_hz']))}",
+                    "lpf": f"LPF {_format_freq_label(float(prof['filter_hz']))}",
+                    "span": f"SPAN {float(prof['capture_span_s']) * 1000.0:.1f} ms",
+                }
+                if prof.get("trigger_note"):
+                    new_vals["trig"] = f"TRIG {prof['trigger_note']}"
+                changed_parts = []
+                for pk, ptxt in new_vals.items():
+                    old_txt = prev_profile_vals.get(pk)
+                    if old_txt is not None and old_txt != ptxt and pk in ("ramp", "f1", "f2", "span"):
+                        changed_parts.append(f"{old_txt} → {ptxt}")
+                        sig_labels[pk].configure(highlightbackground="#34D399", bg="#064E3B")
+                        flash_until[pk] = now_p + 2.5
+                    sig_vars[pk].set(ptxt)
+                    prev_profile_vals[pk] = ptxt
+                if changed_parts:
+                    status_var.set("⚡ Updated: " + "  |  ".join(changed_parts))
+                else:
+                    status_var.set(f"{_format_signal_profile(prof)} · {p_mode}")
             elif kind == "conn":
                 _apply_conn_pill(val[0], val[1])
             elif kind == "refresh_btns":
@@ -1974,6 +2827,13 @@ def launch_gui(
                 start_btn.config(state=tk.NORMAL)
                 stop_btn.config(state=tk.DISABLED)
                 _refresh_disconnect_btn()
+
+        # Clear temporary highlight flash on updated frequency badges
+        now_f = time.perf_counter()
+        for fk in list(flash_until):
+            if now_f >= flash_until[fk]:
+                sig_labels[fk].configure(highlightbackground="#334155", bg="#090F1D")
+                del flash_until[fk]
 
         if closing_deadline is not None and (
             worker_thread is None or not worker_thread.is_alive() or time.perf_counter() >= closing_deadline
@@ -2027,6 +2887,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--average-frames", type=int, default=MAX_AVERAGE_FRAMES)
     parser.add_argument("--window-write-every", type=int, default=DEFAULT_WINDOW_WRITE_EVERY)
     parser.add_argument("--no-roll", action="store_true", help="Disable circular trough roll alignment")
+    parser.add_argument("--no-auto-detect", action="store_true", help="Disable automatic input frequency detection and tuning")
     parser.add_argument(
         "--output-root",
         type=Path,
@@ -2054,6 +2915,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         capture_mode=args.mode,
         roll_to_trough=not args.no_roll,
         display_offset_ms=args.display_offset_ms,
+        auto_detect=not args.no_auto_detect,
     )
     return 0
 

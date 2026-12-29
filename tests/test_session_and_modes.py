@@ -123,6 +123,7 @@ def test_single_mode_uses_normal_peak_trigger_and_ping_pong_lo(
         average_window=5,
         max_valid_cycles=3,
         capture_mode="single",
+        auto_detect=False,
     )
 
     assert inst.released
