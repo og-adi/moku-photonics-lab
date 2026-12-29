@@ -754,15 +754,20 @@ def fit_acquisition_folder(
     save_outputs: bool = True,
     **kwargs: Any,
 ) -> WMSFitResult:
-    """Load `1f_averaged.csv` (or `1f.csv`), optional `2f` and `input.csv`, and fit."""
+    """Load `1f_averaged.csv` (or `1f_raw.csv` / `1f.csv`), optional `2f` and `input.csv`, and fit."""
     d = Path(folder)
-    r1f_path = d / "1f_averaged.csv" if (d / "1f_averaged.csv").exists() else d / "1f.csv"
-    if not r1f_path.exists():
-        raise FileNotFoundError(f"No 1f_averaged.csv or 1f.csv found in '{d}'.")
+    r1f_path: Optional[Path] = None
+    for name in ("1f_averaged.csv", "1f_raw.csv", "1f.csv"):
+        p = d / name
+        if p.exists():
+            r1f_path = p
+            break
+    if r1f_path is None:
+        raise FileNotFoundError(f"No 1f_averaged.csv, 1f_raw.csv, or 1f.csv found in '{d}'.")
     _, r1f = read_lockin_averaged_csv(r1f_path)
 
     r2f: Optional[np.ndarray] = None
-    for name in ("2f_averaged.csv", "2f.csv"):
+    for name in ("2f_averaged.csv", "2f_raw.csv", "2f.csv"):
         p = d / name
         if p.exists():
             _, r2f = read_lockin_averaged_csv(p)

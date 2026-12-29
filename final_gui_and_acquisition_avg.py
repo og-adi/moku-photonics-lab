@@ -1430,12 +1430,49 @@ class _AsyncDiskWriter:
                 tmp.replace(p)
 
             _timed(self.timing_log, "save_averaged_frame", _save_avg, harmonic=h, frame_id=cid)
+            _timed(
+                self.timing_log,
+                "save_raw_frame",
+                lambda h=h, fhz=fhz, acq=acq, ca=ca, ts=ts, mv=mv: _write_single_frame_csv(
+                    tdir / f"{h}_raw.csv", cid, ca, h, fhz, acq, ts, mv
+                ),
+                harmonic=h,
+                frame_id=cid,
+            )
             self.windows[h].add(cid, ca, h, fhz, acq, ts, mv)
         if scid % self.write_every == 0:
             for h in ("1f", "2f"):
                 _timed(self.timing_log, "save_unaveraged_window_csv", lambda h=h: _write_unaveraged_window_csv(self.win_paths[h], self.windows[h]), harmonic=h, frame_id=cid)
         fhz, acq, ca, ts, inv, _ = results["1f"]
         _timed(self.timing_log, "save_input_frame", lambda: _write_single_frame_csv(tdir / "input.csv", cid, ca, "input", fhz, acq, ts, inv), harmonic="input", frame_id=cid)
+        frame_meta = job.get("frame_meta")
+        if frame_meta is None:
+            f1, acq1, ca1, t1, in1, mv1 = results["1f"]
+            f2, acq2, _ca2, t2, _in2, mv2 = results["2f"]
+            frame_meta = {
+                "frame_id": cid,
+                "session_cycle": scid,
+                "captured_at": ca1,
+                "1f_freq_hz": float(f1),
+                "2f_freq_hz": float(f2),
+                "1f_acq_s": float(acq1),
+                "2f_acq_s": float(acq2),
+                "1f_frames_averaged": int(meta["1f"][0]),
+                "2f_frames_averaged": int(meta["2f"][0]),
+                "average_window_frames": int(meta["1f"][1]),
+                "1f_peak_mv": float(np.max(mv1) * 1e3),
+                "1f_t_peak_ms": float(t1[int(np.argmax(mv1))] * 1e3),
+                "2f_peak_mv": float(np.max(mv2) * 1e3),
+                "2f_t_peak_ms": float(t2[int(np.argmax(mv2))] * 1e3),
+                "input_peak_mv": float(np.max(in1) * 1e3),
+            }
+
+        def _save_meta(p: Path = tdir / "frame_meta.json", payload: Dict[str, Any] = frame_meta) -> None:
+            tmp = p.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp.replace(p)
+
+        _timed(self.timing_log, "save_frame_meta", _save_meta, harmonic="all", frame_id=cid)
         self.saved_folders.append(tdir)
         _prune_folders(self.saved_folders)
         self._last_cycle = cid
@@ -1652,6 +1689,7 @@ def run_capture(
     active_ramp_hz: Optional[float] = None
     active_filter_hz = LOCKIN_FILTER_HZ
     active_span_s = CAPTURE_SPAN_S
+    active_trigger_note = ""
     active_harmonics: Tuple[Tuple[str, float], ...] = (("1f", active_f1_hz), ("2f", active_f2_hz))
     last_ids = [
         _sync_from_existing_raw_window(win_paths[h], avgs[h], windows[h], expected_span_s=active_span_s)
@@ -1672,6 +1710,9 @@ def run_capture(
             state_callback(kind, text)
 
     def _emit_profile(prof: Dict[str, Any]) -> None:
+        nonlocal active_trigger_note
+        if prof.get("trigger_note"):
+            active_trigger_note = str(prof["trigger_note"])
         if profile_callback is not None:
             profile_callback(prof)
 
@@ -2083,9 +2124,41 @@ def run_capture(
                 "circular_roll_align", 0.0, harmonic="all", frame_id=cycle_count,
                 details=f"roll={roll_to_trough}; trough_idx={used_trough}",
             )
+            frame_meta = {
+                "frame_id": cycle_count,
+                "session_cycle": session_cycles,
+                "captured_at": results["1f"][2],
+                "capture_mode": capture_mode,
+                "roll_to_trough": bool(roll_to_trough),
+                "trough_idx": int(used_trough),
+                "1f_freq_hz": float(results["1f"][0]),
+                "2f_freq_hz": float(results["2f"][0]),
+                "ramp_freq_hz": float(active_ramp_hz) if active_ramp_hz is not None else None,
+                "filter_hz": float(active_filter_hz),
+                "capture_span_s": float(active_span_s),
+                "1f_acq_s": float(results["1f"][1]),
+                "2f_acq_s": float(results["2f"][1]),
+                "ema_alpha": float(ema_alpha),
+                "1f_ema_alpha": float(avgs["1f"].last_alpha),
+                "2f_ema_alpha": float(avgs["2f"].last_alpha),
+                "1f_ema_triggered": bool(avgs["1f"].last_triggered),
+                "2f_ema_triggered": bool(avgs["2f"].last_triggered),
+                "1f_max_z": float(avgs["1f"].last_max_z),
+                "2f_max_z": float(avgs["2f"].last_max_z),
+                "1f_frames_averaged": int(meta["1f"][0]),
+                "2f_frames_averaged": int(meta["2f"][0]),
+                "average_window_frames": int(meta["1f"][1]),
+                "1f_peak_mv": float(np.max(results["1f"][5]) * 1e3),
+                "1f_t_peak_ms": float(results["1f"][3][int(np.argmax(results["1f"][5]))] * 1e3),
+                "2f_peak_mv": float(np.max(results["2f"][5]) * 1e3),
+                "2f_t_peak_ms": float(results["2f"][3][int(np.argmax(results["2f"][5]))] * 1e3),
+                "input_peak_mv": float(np.max(results["1f"][4]) * 1e3),
+                "trigger_note": active_trigger_note,
+            }
             writer.submit({
                 "cycle_count": cycle_count, "session_cycles": session_cycles,
                 "cycle_dt": dt, "cycle_results": results, "avg_snapshots": snaps, "avg_meta": meta,
+                "frame_meta": frame_meta,
             })
             if frame_callback:
                 frame_callback({

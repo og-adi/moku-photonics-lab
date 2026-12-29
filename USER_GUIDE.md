@@ -93,7 +93,7 @@ Open **PowerShell** in the project root folder (`moku-photonics-lab`):
 ## 4. Running a Capture (GUI Walkthrough)
 
 ### Choosing the right script
-- **Use `final_gui_and_acquisition_avg.py`** when you want **rolling averages** (1–100 frames), side-by-side raw vs. averaged plots, and periodic 100-frame raw CSV dumps.
+- **Use `final_gui_and_acquisition_avg.py`** when you want **Adaptive EMA averaging**, automatic ramp/carrier detection, `single`/`dual` capture modes, smooth blitted plots, self-contained 6-file per-frame folders, and one-click **`Fit 1f`** WMS-1f Voigt autofitting.
 - **Use `unavg.py`** when you want the **fastest disk writes** with a single unaveraged `1f.csv`, `2f.csv`, and `input.csv` inside each timestamp folder.
 
 ### Step-by-step capture
@@ -162,6 +162,10 @@ All active runs save into `work results\lockin_only\` (you can override the pare
 | `time_s` | Sample time relative to trigger start (seconds). |
 | `voltage_v` | Measured voltage (Volts). GUI multiplies by `1000` for `mV` display. |
 
+### `1f_raw.csv`, `2f_raw.csv`, and `frame_meta.json` *(avg GUI, saved in every timestamp folder)*
+- `1f_raw.csv` & `2f_raw.csv` use the same 8-column `FRAME_FIELDS` schema as `input.csv`, storing the single unaveraged `1f`/`2f` trace captured for that exact timestamp folder.
+- `frame_meta.json` stores that frame's complete capture snapshot (`frame_id`, `session_cycle`, `captured_at`, `capture_mode`, `roll_to_trough`, `trough_idx`, `1f_freq_hz`, `2f_freq_hz`, `ramp_freq_hz`, `filter_hz`, `capture_span_s`, `1f_acq_s`, `2f_acq_s`, `ema_alpha`, `1f_ema_alpha`, `2f_ema_alpha`, `1f_ema_triggered`, `2f_ema_triggered`, `1f_max_z`, `2f_max_z`, `1f_frames_averaged`, `2f_frames_averaged`, `average_window_frames`, `1f_peak_mv`, `1f_t_peak_ms`, `2f_peak_mv`, `2f_t_peak_ms`, `input_peak_mv`, `trigger_note`).
+
 ### `1f_averaged.csv` and `2f_averaged.csv`
 | Column | Description |
 |---|---|
@@ -224,7 +228,12 @@ All tests run offline using mocked `LockInAmp` objects:
 python -m pytest -v
 ```
 
-Coverage:
-- `tests/test_active_guis.py` — Tests `final_gui_and_acquisition_avg.py` and `unavg.py` (root normalization, timebase-mismatch guard, hydration skip, timing tracker reset, cycle limits, `input.csv` consistency, ownership release, and JSON/CSV summary output).
-- `tests/test_lockin_harmonics_gui.py` — Tests legacy GUI rolling average, CSV migrations, and event loop.
-- `tests/test_lockin_only_capture.py` — Tests legacy console capture module.
+Coverage (**78 offline tests**):
+- `tests/test_active_guis.py` — End-to-end `final_gui_and_acquisition_avg.py` and `unavg.py` tests (including 6-file per-frame folder checks & `frame_meta.json`).
+- `tests/test_adaptive_ema.py` — `AdaptiveEMATraceAverage` noise floor, step jumps, and validation.
+- `tests/test_alignment_and_trigger.py` — Trough rolling, FFT cross-correlation lag lock, and near-peak trigger clamping.
+- `tests/test_auto_freq_detect.py` — Automatic unaliased carrier/ramp detection, mid-run shift tracking, and timebase restoration.
+- `tests/test_session_and_modes.py` — Warm session reuse, `single` vs. `dual` MIM modes, and clean release.
+- `tests/test_storage_and_timing.py` — `_AsyncDiskWriter`, `1f_raw.csv`/`2f_raw.csv`/`frame_meta.json`, tail-only reader, pruning, and timing telemetry.
+- `tests/test_wms_autofit.py` — Pure-NumPy HITRAN Voigt autofitting, real `calibration/Del_nu.csv` loading, and JSON/PNG export.
+- `tests/test_lockin_harmonics_gui.py` & `tests/test_lockin_only_capture.py` — Legacy script regression coverage.

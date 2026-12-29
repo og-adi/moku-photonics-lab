@@ -39,8 +39,12 @@ def test_periodic_quadrature_matches_high_res_reference() -> None:
     np.testing.assert_allclose(y_32, y_256, rtol=1e-5, atol=1e-6)
 
 
-def test_fit_recovers_ground_truth_on_1024_pt_moku_trace() -> None:
+def test_fit_recovers_ground_truth_on_1024_pt_moku_trace(tmp_path: Path) -> None:
+    import shutil
+
     hitran = wms.load_hitran_lines(CAL_DIR / wms.HITRAN_FILENAME)
+    shutil.copy2(CAL_DIR / wms.HITRAN_FILENAME, tmp_path / wms.HITRAN_FILENAME)
+    shutil.copy2(CAL_DIR / wms.PSI1_FILENAME, tmp_path / wms.PSI1_FILENAME)
     temp_c = 32.0
     s_t = hitran.line_strength_at_temp(273.15 + temp_c)
     true_p_atm = 0.85
@@ -65,7 +69,7 @@ def test_fit_recovers_ground_truth_on_1024_pt_moku_trace() -> None:
     fit = wms.fit_wms_1f(
         r1f=r1f_synthetic,
         hitran=hitran,
-        calibration_dir=CAL_DIR,
+        calibration_dir=tmp_path,
         resonator=np.array([]),  # force clean linear_fallback matching synthetic axis
         del_nu_ghz_fallback=1.0,
         temperature_c=temp_c,
@@ -76,7 +80,23 @@ def test_fit_recovers_ground_truth_on_1024_pt_moku_trace() -> None:
     assert fit.r_squared > 0.985
     assert np.isclose(fit.pressure_atm, true_p_atm, rtol=0.08)
     assert np.isclose(fit.mole_percent, true_mole_pct, rtol=0.08)
+    assert fit.del_nu_source == "scalar_fallback (1 GHz)"
     assert any("Del_nu.csv" in w for w in fit.warnings)
+
+
+def test_real_del_nu_csv_loads_without_warnings() -> None:
+    hitran = wms.load_hitran_lines(CAL_DIR / wms.HITRAN_FILENAME)
+    del_nu_vals = wms.fit_linear_calibration(CAL_DIR / wms.DEL_NU_FILENAME, n_out=64, scale=1.0e9, flip=True)
+    assert len(del_nu_vals) == 64
+    assert np.all(np.isfinite(del_nu_vals))
+    assert 5.5e9 <= float(np.min(del_nu_vals)) <= 6.5e9
+    assert 8.5e9 <= float(np.max(del_nu_vals)) <= 9.5e9
+
+    r1f = 0.040 + 0.004 * np.exp(-((np.linspace(-1.0, 1.0, 256)) / 0.25) ** 2)
+    fit = wms.fit_wms_1f(r1f=r1f, hitran=hitran, calibration_dir=CAL_DIR)
+    assert fit.del_nu_source == wms.DEL_NU_FILENAME
+    assert fit.psi1_source == wms.PSI1_FILENAME
+    assert fit.warnings == []
 
 
 def test_fit_acquisition_folder_saves_json_and_plot(tmp_path: Path) -> None:

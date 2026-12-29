@@ -171,10 +171,19 @@ def test_avg_run_capture_resets_tracker_and_saves_consistent_outputs(
         p for p in out.iterdir() if p.is_dir() and p.name != "raw_unaveraged_data"
     )
     assert len(ts_folders) == 2
+    for folder in ts_folders:
+        assert (folder / "1f_averaged.csv").exists()
+        assert (folder / "2f_averaged.csv").exists()
+        assert (folder / "1f_raw.csv").exists()
+        assert (folder / "2f_raw.csv").exists()
+        assert (folder / "input.csv").exists()
+        assert (folder / "frame_meta.json").exists()
     latest = ts_folders[-1]
-    assert (latest / "1f_averaged.csv").exists()
-    assert (latest / "2f_averaged.csv").exists()
-    assert (latest / "input.csv").exists()
+    meta = json.loads((latest / "frame_meta.json").read_text(encoding="utf-8"))
+    assert meta["capture_mode"] == "single"
+    assert meta["1f_freq_hz"] == avg_gui.SINE_FREQUENCY_HZ
+    assert meta["2f_freq_hz"] == 2.0 * avg_gui.SINE_FREQUENCY_HZ
+    assert meta["trigger_note"] != ""
     with (latest / "input.csv").open(newline="", encoding="utf-8") as f:
         first_row = next(csv.DictReader(f))
     assert float(first_row["lo_frequency_hz"]) == avg_gui.SINE_FREQUENCY_HZ

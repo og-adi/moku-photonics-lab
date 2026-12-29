@@ -1,6 +1,6 @@
 # <img src="assets/photodetector_icon.png" width="34" align="absmiddle" alt="Photodetector Icon"/> Moku:Go Photonics Lab, IITGN
 
-Real-time **Moku:Go Lock-In Amplifier (`1f` / `2f`)** photodetector acquisition and visualization suite for **Moku:Go Photonics Lab, IITGN**. It reads an **external waveform generator on Input 1**, demodulates **Polar `R`** at **1f (`8 kHz`)** and **2f (`16 kHz`)** in either **peak-triggered `single` mode** or **fast 2-slot Multi-Instrument `dual` mode**, aligns traces via raw trough rolling + FFT circular cross-correlation, filters noise with **Adaptive EMA**, animates traces smoothly at **~13 ms/frame** via Matplotlib blitting, and logs timestamped CSV datasets with per-stage timing telemetry.
+Real-time **Moku:Go Lock-In Amplifier (`1f` / `2f`)** photodetector acquisition, visualization, and **calibration-free HITRAN H₂O WMS-1f Voigt autofitting** suite for **Moku:Go Photonics Lab, IITGN**. It reads an **external waveform generator on Input 1**, **automatically detects the carrier (`250 Hz–500 kHz`) and ramp (`0.5–250 Hz`) frequencies**, demodulates **Polar `R`** at **1f** and **2f** in either **peak-triggered `single` mode** or **fast 2-slot Multi-Instrument `dual` mode** (near-peak `MainOutput` `Auto` trigger lock), aligns traces via raw trough rolling + FFT circular cross-correlation, filters noise with **Adaptive EMA**, animates traces smoothly at **~13 ms/frame** via Matplotlib blitting, saves **self-contained 6-file per-frame folders** (`input.csv`, `1f_averaged.csv`, `2f_averaged.csv`, `1f_raw.csv`, `2f_raw.csv`, `frame_meta.json`), and fits pressure + H₂O mole fraction directly via the **`Fit 1f`** button or CLI.
 
 > **New to this project?** Start with [Quick Start](#quick-start-windows) below, then follow the complete step-by-step [USER_GUIDE.md](USER_GUIDE.md).
 
@@ -10,8 +10,15 @@ Real-time **Moku:Go Lock-In Amplifier (`1f` / `2f`)** photodetector acquisition 
 
 ```text
 moku-photonics-lab/
-├── final_gui_and_acquisition_avg.py  # Primary GUI: Photonics Lab · Photodetector (single/dual + Adaptive EMA)
+├── final_gui_and_acquisition_avg.py  # Primary GUI: Photonics Lab · Photodetector (auto-freq, single/dual, Adaptive EMA, Fit 1f)
+├── wms_autofit.py                    # Calibration-free HITRAN H₂O (~7185.6 cm⁻¹) WMS-1f Voigt autofitting (pure NumPy + stdlib)
 ├── unavg.py                          # Lightweight GUI: unaveraged single frames per folder only
+├── calibration/                      # All 4 real WMS spectroscopy calibration assets
+│   ├── README.md
+│   ├── HITRAN_isolated_hotline_watervapour.xlsx
+│   ├── Psi_1.xlsx
+│   ├── Del_nu.csv
+│   └── Resonator.xlsx
 ├── requirements.txt                  # Core runtime dependencies
 ├── requirements-dev.txt              # Runtime + pytest testing dependencies
 ├── pyproject.toml                    # Package metadata & pytest configuration
@@ -36,7 +43,9 @@ moku-photonics-lab/
 │   ├── test_adaptive_ema.py          # AdaptiveEMATraceAverage (noise, jumps, ADC floor, validation)
 │   ├── test_alignment_and_trigger.py # Trough roll, FFT xcorr alignment & near-peak trigger
 │   ├── test_session_and_modes.py     # Warm session reuse, single vs. dual modes & error release
-│   ├── test_storage_and_timing.py    # Async writer, tail-only reader, pruning & timing telemetry
+│   ├── test_storage_and_timing.py    # Async writer (6-file folders), tail-only reader, pruning & timing telemetry
+│   ├── test_auto_freq_detect.py      # Unaliased carrier/ramp auto-detection, mid-run shift tracking & timebase restore
+│   ├── test_wms_autofit.py           # Pure-NumPy HITRAN Voigt autofit, Del_nu.csv loading & JSON/plot export
 │   ├── test_active_guis.py           # End-to-end integration tests for active GUIs
 │   ├── test_lockin_harmonics_gui.py  # Legacy harmonics GUI tests
 │   ├── test_lockin_only_capture.py   # Legacy capture tests
@@ -178,8 +187,10 @@ Or test **any individual capability** in isolation (no Moku hardware required):
 | **Adaptive EMA** | `pytest tests/test_adaptive_ema.py -v` | 12-bit ADC noise floor, Gaussian suppression, `z > 4σ` jump acceleration, `min_frames_for_jump`, timebase reset, param validation |
 | **Alignment & Trigger** | `pytest tests/test_alignment_and_trigger.py -v` | Bias-free raw trough detection, circular rolling, FFT cross-correlation lag lock, near-peak `Normal` trigger clamping & fallback |
 | **Sessions & Modes** | `pytest tests/test_session_and_modes.py -v` | `MokuSessionHolder` warm reuse & error release, `single` ping-pong LO + `wait_reacquire=True`, `dual` MIM `Auto` trigger + zero LO switches |
-| **Storage & Timing** | `pytest tests/test_storage_and_timing.py -v` | Tail-only raw CSV reader & sorting, hydration, folder pruning, `_AsyncDiskWriter`, `TimingLog`, JSON/CSV report generation |
-| **Active GUI Integration** | `pytest tests/test_active_guis.py -v` | End-to-end runs of `final_gui_and_acquisition_avg.py` and `unavg.py`, cached payload handling & label formatting |
+| **Storage & Timing** | `pytest tests/test_storage_and_timing.py -v` | Tail-only raw CSV reader & sorting, hydration, folder pruning, `_AsyncDiskWriter` (all 6 per-frame files), `TimingLog`, JSON/CSV reports |
+| **Auto Frequency Detection** | `pytest tests/test_auto_freq_detect.py -v` | Unaliased carrier (`250 Hz–500 kHz`) & ramp (`0.5–250 Hz`) detection, mid-run shift tracking, `try...finally` timebase restore |
+| **WMS-1f Voigt Autofitting** | `pytest tests/test_wms_autofit.py -v` | Real `HITRAN`/`Psi_1`/`Del_nu.csv`/`Resonator` loading, quadrature accuracy, synthetic ground-truth recovery, folder JSON/PNG output |
+| **Active GUI Integration** | `pytest tests/test_active_guis.py -v` | End-to-end runs of `final_gui_and_acquisition_avg.py` and `unavg.py`, 6-file folder checks, cached payload & label formatting |
 | **Legacy Compatibility** | `pytest tests/test_lockin_harmonics_gui.py tests/test_lockin_only_capture.py -v` | Historical script regression coverage |
 
 **Live-hardware probes (requires connected Moku:Go + `$env:MOKU_IP`):**
@@ -191,6 +202,24 @@ python -m Test.moku_run
 # 2-slot MIM dual LockInAmp direct probe
 python tests/test_dual_lockin.py --ip <MOKU_IP> --frames 5 --timeout 15
 ```
+
+---
+
+## WMS-1f Voigt Autofitting (`wms_autofit.py`)
+
+Built directly from pure **NumPy + Python stdlib** (no `scipy`, `pandas`, or `openpyxl` required) with all 4 real calibration assets in [`calibration/`](calibration/README.md):
+
+- **In the GUI:** Click **`Fit 1f`** on the toolbar of `final_gui_and_acquisition_avg.py` to run non-blocking calibration-free fitting on the latest captured frame and inspect the dark-themed Voigt fit + residual popup.
+- **From the CLI:**
+  ```powershell
+  # Fit a captured timestamp folder (writes wms_fit.json + wms_fit_plot.png inside the folder)
+  python wms_autofit.py --folder "work results\lockin_only\<YYYY-MM-DD_HH-MM-SS_ffffff>"
+
+  # Fit standalone CSV traces
+  python wms_autofit.py --r1f R1f.csv --r2f R2f.csv --pd PD_output.csv
+  ```
+- **Calibration assets (`calibration/`):** `HITRAN_isolated_hotline_watervapour.xlsx` (15 H₂O lines near `7185.6 cm⁻¹`), `Psi_1.xlsx` (IM–FM phase shift), `Del_nu.csv` (FM modulation amplitude, `50–250 mV` → `6.0–9.0 GHz`), and `Resonator.xlsx` (Fabry–Pérot etalon trace, `FSR = 0.4095 GHz`).
+- **Fallback safety:** `fit_acquisition_folder()` automatically uses `1f_averaged.csv`/`2f_averaged.csv` when available and falls back to `1f_raw.csv`/`2f_raw.csv` otherwise.
 
 ---
 
@@ -217,10 +246,15 @@ Both active scripts write under `work results\lockin_only\` (gitignored by defau
 ```text
 work results\lockin_only\
 ├── <YYYY-MM-DD_HH-MM-SS_ffffff>\
-│   ├── input.csv             # Input 1 frame (live in single mode; cal reference in dual mode)
+│   ├── input.csv             # Input 1 photodetector frame (live in single mode; cal reference in dual mode)
 │   ├── 1f_averaged.csv       # Adaptive EMA output for 1f (1f.csv in unavg.py)
-│   └── 2f_averaged.csv       # Adaptive EMA output for 2f (2f.csv in unavg.py)
-├── raw_unaveraged_data\      # (avg GUI only) rolling latest 100 raw frames per harmonic
+│   ├── 2f_averaged.csv       # Adaptive EMA output for 2f (2f.csv in unavg.py)
+│   ├── 1f_raw.csv            # Raw single-frame 1f trace for this cycle
+│   ├── 2f_raw.csv            # Raw single-frame 2f trace for this cycle
+│   ├── frame_meta.json       # Frame metadata (freqs, ramp, LPF, span, EMA state, trigger, peak metrics)
+│   ├── wms_fit.json          # (optional, after Fit 1f / CLI) fitted pressure, H₂O %, R², RMSE & sources
+│   └── wms_fit_plot.png      # (optional, after Fit 1f / CLI) dark-themed Voigt fit & residual plot
+├── raw_unaveraged_data\      # (avg GUI only) rolling latest 100 raw frames per harmonic (restart hydration)
 │   ├── 1f_100_frames.csv
 │   └── 2f_100_frames.csv
 ├── task_timing.csv           # Per-stage timing events for every run
@@ -252,3 +286,4 @@ See [USER_GUIDE.md](USER_GUIDE.md#csv-output-schemas) for full CSV schemas.
 - **Dec 18, 2026:** Consolidated dark-themed external-Input-1 GUIs (`final_gui_and_acquisition_avg.py`, `unavg.py`), mV plots, zoom/pan, and ramp/LPF sweeps.
 - **Dec 22, 2026:** Repo reorganization (`legacy/`, `tests/`), `requirements.txt`, `pyproject.toml`, `USER_GUIDE.md`, and initial Mermaid flowcharts.
 - **Dec 23, 2026:** Async disk writer, ping-pong LO switching, Adaptive EMA, 2-slot MIM `dual` mode, FFT trough/phase alignment, warm session reuse, blitted animations, **Photonics Lab · Photodetector** rebrand & icon, real benchmark charts, and modular capability tests.
+- **Dec 29, 2026:** Automatic unaliased carrier/ramp detection with dynamic timebase scaling & mid-run tracking, `dual`-mode near-peak `MainOutput` `Auto` trigger lock, live `RAMP`/`1f`/`2f`/`LPF`/`SPAN`/`TRIG` badges, fast disconnect & link-drop handling, merged pure-NumPy **HITRAN WMS-1f Voigt autofitting** (`wms_autofit.py` + `Fit 1f` GUI popup) with all 4 calibration files including `Del_nu.csv`, and **self-contained 6-file per-frame folders** (`1f_raw.csv`, `2f_raw.csv`, `frame_meta.json`). Verified with **`78 passed`**.

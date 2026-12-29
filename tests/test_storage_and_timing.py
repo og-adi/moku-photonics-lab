@@ -117,5 +117,18 @@ def test_async_disk_writer_writes_all_outputs_and_flushes(tmp_path: Path) -> Non
     assert len(saved) == 1
     assert (saved[0] / "1f_averaged.csv").exists()
     assert (saved[0] / "2f_averaged.csv").exists()
+    assert (saved[0] / "1f_raw.csv").exists()
+    assert (saved[0] / "2f_raw.csv").exists()
     assert (saved[0] / "input.csv").exists()
+    assert (saved[0] / "frame_meta.json").exists()
+    fmeta = json.loads((saved[0] / "frame_meta.json").read_text(encoding="utf-8"))
+    assert fmeta["frame_id"] == 1
+    assert fmeta["1f_freq_hz"] == 8000.0
+    assert fmeta["2f_freq_hz"] == 16000.0
+    assert np.isclose(fmeta["1f_peak_mv"], 100.0)
+    assert np.isclose(fmeta["2f_peak_mv"], 50.0)
+    with (saved[0] / "1f_raw.csv").open(newline="", encoding="utf-8") as f:
+        rows_1f = list(csv.DictReader(f))
+    assert len(rows_1f) == 32
+    assert rows_1f[0]["harmonic"] == "1f"
     assert paths["1f"].exists() and paths["2f"].exists()
