@@ -9,7 +9,7 @@ Real-time **Moku:Go Lock-In Amplifier (`1f` / `2f`)** acquisition, visualization
 ## How It Works (30-Second Overview)
 
 1. **Auto-Detect & Acquire:** Plug an external waveform generator (ramp + sine modulation) into **Moku:Go Input 1**. The GUI automatically detects both the modulation frequency (`250 Hz–500 kHz`) and ramp frequency (`0.5–250 Hz`), scales the timebase and low-pass filter, locks the trigger near the peak, and captures `1f` and `2f` Lock-In traces (`single` or `1.6×` faster 2-slot `dual` mode).
-2. **Smooth & Align:** Each frame is trough-aligned, phase-locked via FFT cross-correlation, smoothed with **Adaptive EMA** (quiets noise without lagging behind sudden jumps), and animated smoothly on screen at `~13 ms/frame`.
+2. **Isolate, Smooth & Align:** Each frame automatically removes the ramp flyback spike, crops strictly to the **pure `1f` dispersive sine and `2f` Gaussian curve** (`~369` pts, `--no-isolate` to disable), aligns via FFT cross-correlation, smooths with **Adaptive EMA**, and animates smoothly at `~13 ms/frame`.
 3. **Auto-Process & Save Everything:** On a background thread (`~289 ms/frame` steady-state, so live acquisition never slows down), every captured timestamp folder saves **all 8 files**: raw traces, averaged traces, frame metadata, and the fitted H₂O **pressure + mole fraction** (`wms_fit.json` + `wms_fit_plot.png`). At the end of every run, a complete **Timing Report** (`timing_report.md`, `timing_summary.json`, `timing_summary.csv`) is generated automatically.
 
 ### Which Mode Should I Use?
@@ -64,6 +64,7 @@ moku-photonics-lab/
 │   ├── test_storage_and_timing.py    # Async writer (8-file folders w/ auto WMS), tail-only reader, pruning & timing telemetry
 │   ├── test_auto_freq_detect.py      # Unaliased carrier/ramp auto-detection, mid-run shift tracking & timebase restore
 │   ├── test_dual_drift_watcher.py    # Passive dual drift watcher, cycle-10 safety check & no-op recal skip
+│   ├── test_isolate_curves.py        # Flyback removal & pure 1f sine / 2f Gaussian curve isolation
 │   ├── test_wms_autofit.py           # Pure-NumPy HITRAN Voigt autofit, Del_nu.csv loading & JSON/plot export
 │   ├── test_active_guis.py           # End-to-end integration tests for active GUIs
 │   ├── test_lockin_harmonics_gui.py  # Legacy harmonics GUI tests
@@ -132,16 +133,17 @@ See the visual chart above ([assets/single_vs_dual_timing.png](assets/single_vs_
 
 | What You Care About | `single` Mode | `dual` Mode (Recommended) | Plain-English Takeaway |
 | --- | ---: | ---: | --- |
-| **Acquisition (`1f + 2f`)** | `1.16 s` | **`0.55 s`** *(0.55–0.73 s)* | `dual` is **`1.6–2.1×` faster** (no LO switching) |
-| **Processing (`Disk + WMS & PNG`)** | `~0.53 s`* | **`0.53 s`** | `38 ms` disk (8 files) + `494 ms` WMS fit & PNG |
-| **Final Total / Cycle *(Live, Overlapped)*** | **`~1.16 s`** | **`~0.55 s`** | Background processing finishes **before** the next frame arrives |
-| **Final Total / Cycle *(Sequential `Acq + Proc`)*** | **`~1.69 s`** | **`1.08 s`** | Measured back-to-back sum (`1,084 ms` in `dual`) |
-| **100-frame rolling CSV flush** | `4.2 ms` | **`4.2 ms`** | Down from `559 ms` (**`133×` faster**, every 50 cycles) |
+| **Acquisition (`1f + 2f`)** | `1.16 s` | **`0.55–0.83 s`** | `dual` is **`1.4–2.1×` faster** (no LO switching) |
+| **Processing (`Disk + WMS & PNG`)** | `~0.67 s`* | **`0.67 s`** | `45 ms` disk (8 files) + `627 ms` WMS fit & PNG |
+| **Final Total / Cycle *(Live, Overlapped)*** | **`~1.16 s`** | **`~0.83 s`** *(short: `0.55 s`)* | Processing finishes **before** the next frame arrives |
+| **Final Total / Cycle *(Sequential `Acq + Proc`)*** | **`~1.83 s`** | **`1.50 s`** *(short: `1.08 s`)* | Back-to-back sum (`828 + 672 = 1,500 ms` sustained) |
+| **100-frame rolling CSV flush** | `18.6 ms` | **`4.2–18.6 ms`** | Down from `559 ms` (**`30–133×` faster**, every 50 cycles) |
+| **Auto Freq check (every 10 cyc)** | `—` | **`1.47 s`** *(2 probes)* | Down from `1.79 s`; skips recal when unchanged (`95%+` hit rate) |
 | **Live GUI plot update** | `13 ms` | **`13 ms`** | Smooth `60 fps` blitted glide (down from `160 ms`) |
 | **Startup / Stop → Start** | `9.3 s` / **`< 0.5 s`** | `~12–15 s` / **`< 0.5 s`** | Warm session stays alive until you click **Disconnect** |
 | **Input 1 & Trigger** | Live every frame (`Normal` peak lock) | Cal ref (`Auto` peak lock + xcorr) | Pick `single` for live `Input 1`; `dual` for speed |
 
-*(\*`single` acquisition is from the Dec 23 live run; `dual` acquisition `552.05 ms` and background processing `531.73 ms` are from the latest Dec 30 live run `20261230_181955_078663`: 35 cycles in `42.95 s` incl. cold start and 10-cycle safety checks.)*
+*(\*`single` acquisition is from the Dec 23 live run; `dual` sustained numbers come from the **1,050-cycle, 17.9-minute** Dec 30 live run `20261230_194722_445958` (`0.978 cyc/s` end-to-end incl. 107 auto-freq checks & 6 cal frames).)*
 
 ---
 
@@ -206,6 +208,7 @@ Or test **any individual capability** in isolation (no Moku hardware required):
 | **Storage & Timing** | `pytest tests/test_storage_and_timing.py -v` | Tail-only raw CSV reader & sorting, hydration, folder pruning, `_AsyncDiskWriter` (all 8 per-frame files incl. `wms_fit.json` & `wms_fit_plot.png`), `TimingLog`, JSON/CSV reports |
 | **Auto Frequency Detection** | `pytest tests/test_auto_freq_detect.py -v` | Unaliased carrier (`250 Hz–500 kHz`) & ramp (`0.5–250 Hz`) detection, mid-run shift tracking, `try...finally` timebase restore |
 | **Dual Drift Watcher** | `pytest tests/test_dual_drift_watcher.py -v` | Passive `xcorr`/collapse drift trigger, cycle-10 fast safety check & no-op recalibration skip |
+| **Pure Curve Isolation** | `pytest tests/test_isolate_curves.py -v` | Flyback spike removal, constant-length `1f` sine / `2f` Gaussian crop, jitter & flat-trace safety |
 | **WMS-1f Voigt Autofitting** | `pytest tests/test_wms_autofit.py -v` | Real `HITRAN`/`Psi_1`/`Del_nu.csv`/`Resonator` loading, quadrature accuracy, synthetic ground-truth recovery, folder JSON/PNG output |
 | **Active GUI Integration** | `pytest tests/test_active_guis.py -v` | End-to-end runs of `final_gui_and_acquisition_avg.py` and `unavg.py`, 8-file folder checks, cached payload & label formatting |
 | **Legacy Compatibility** | `pytest tests/test_lockin_harmonics_gui.py tests/test_lockin_only_capture.py -v` | Historical script regression coverage |
@@ -316,4 +319,4 @@ See [USER_GUIDE.md](USER_GUIDE.md#6-understanding-the-output-files--csv-schemas)
 - **Dec 22, 2026:** Repo reorganization (`legacy/`, `tests/`), `requirements.txt`, `pyproject.toml`, `USER_GUIDE.md`, and initial Mermaid flowcharts.
 - **Dec 23, 2026:** Async disk writer, ping-pong LO switching, Adaptive EMA, 2-slot MIM `dual` mode, FFT trough/phase alignment, warm session reuse, blitted animations, **Photonics Lab · Photodetector** rebrand & icon, real benchmark charts, and modular capability tests.
 - **Dec 29, 2026:** Automatic unaliased carrier/ramp detection with dynamic timebase scaling & mid-run tracking, `dual`-mode near-peak `MainOutput` `Auto` trigger lock, live `RAMP`/`1f`/`2f`/`LPF`/`SPAN`/`TRIG` badges, fast disconnect & link-drop handling, merged pure-NumPy **HITRAN WMS-1f Voigt autofitting** (`wms_autofit.py` + `Fit 1f` GUI popup) with all 4 calibration files including `Del_nu.csv`, and **self-contained 8-file per-frame folders** (`1f_raw.csv`, `2f_raw.csv`, `frame_meta.json`, auto `wms_fit.json`, auto `wms_fit_plot.png`).
-- **Dec 30, 2026:** Updated default WMS cell constants (`18.5 cm`, `23 °C`), added automatic **data-processing & total timing reports** (`timing_report.md`, expanded JSON/CSV, two-line live GUI HUD), added **`4.2 ms` cached-chunk rolling CSV flush** (every `50` cycles), **`0 ms` passive `dual` drift watcher**, no-op recalibration skip, fast 10-cycle check (`skip_fine_if_unchanged`), refreshed flowchart & timing visuals, and simplified `README.md`. Verified with **`80 passed`**.
+- **Dec 30, 2026:** Updated default WMS cell constants (`18.5 cm`, `23 °C`), added automatic **data-processing & total timing reports** (`timing_report.md`, expanded JSON/CSV, two-line live GUI HUD), added **`4.2–18.6 ms` cached-chunk rolling CSV flush** (every `50` cycles), **`0 ms` passive `dual` drift watcher**, no-op recalibration skip (`95%+` hit rate), fast 2-probe 10-cycle check (`skip_fine_if_unchanged`), **automatic flyback removal & pure `1f` sine / `2f` Gaussian curve isolation** (`369` pts, `R²` `-0.018 → +0.343`, `--no-isolate`), refreshed flowchart & timing visuals, and verified over a **1,050-cycle live run** (`0.978 cyc/s` sustained). Verified with **`84 passed`**.

@@ -206,6 +206,7 @@ Configuration constants live at the top of both [final_gui_and_acquisition_avg.p
 | `CAPTURE_SPAN_S` | `0.1` (`100 ms`, auto-scaled when `Auto Freq` detects ramp) | `0.1` (`100 ms`) |
 | `MAX_SAVED_TIMESTAMP_FOLDERS` | `100` | `100` |
 | `DEFAULT_WINDOW_WRITE_EVERY` | `50` (`4.2 ms` cached-chunk flush) | — |
+| `DEFAULT_ISOLATE_FEATURES` | `True` (strips ramp flyback; crops to pure `1f` sine & `2f` Gaussian, `~369` pts; disable via `--no-isolate`) | — |
 | `AUTO_DUAL_RAMP_CHECK_CYCLES` | `10` (plus `0 ms` passive drift watcher) | — |
 
 > **Tip:** If you change `CAPTURE_SPAN_S` in `final_gui_and_acquisition_avg.py`, existing `raw_unaveraged_data/*.csv` frames with a different span are automatically skipped during hydration so averages are never corrupted or clamped across mismatched timebases.
@@ -236,12 +237,13 @@ All tests run offline using mocked `LockInAmp` objects:
 python -m pytest -v
 ```
 
-Coverage (**80 offline tests**):
+Coverage (**84 offline tests**):
 - `tests/test_active_guis.py` — End-to-end `final_gui_and_acquisition_avg.py` and `unavg.py` tests (including 8-file per-frame folder checks & `frame_meta.json`).
 - `tests/test_adaptive_ema.py` — `AdaptiveEMATraceAverage` noise floor, step jumps, and validation.
 - `tests/test_alignment_and_trigger.py` — Trough rolling, FFT cross-correlation lag lock, and near-peak trigger clamping.
 - `tests/test_auto_freq_detect.py` — Automatic unaliased carrier/ramp detection, mid-run shift tracking, and timebase restoration.
 - `tests/test_dual_drift_watcher.py` — Passive `dual` drift watcher, cycle-10 safety check, and no-op recalibration skip.
+- `tests/test_isolate_curves.py` — Flyback spike removal & pure `1f` sine / `2f` Gaussian isolation (constant length & real-capture check).
 - `tests/test_session_and_modes.py` — Warm session reuse, `single` vs. `dual` MIM modes, and clean release.
 - `tests/test_storage_and_timing.py` — `_AsyncDiskWriter` (8-file folders), `4 ms` cached flush, tail-only reader, pruning, and `timing_report.md` telemetry.
 - `tests/test_wms_autofit.py` — Pure-NumPy HITRAN Voigt autofitting, real `calibration/Del_nu.csv` loading, and JSON/PNG export.

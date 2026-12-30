@@ -746,6 +746,95 @@ def _find_ramp_trough_index(input_v: np.ndarray) -> int:
 
 
 
+def _find_flyback_edge_index(values: np.ndarray, min_ratio: float = 5.0) -> Optional[int]:
+    """Return index of a sharp ramp flyback discontinuity, or None if no spike exists."""
+    arr = np.asarray(values, dtype=float)
+    n = len(arr)
+    if n < 128 or float(np.ptp(arr)) < 1e-4:
+        return None
+    dv = np.abs(np.diff(arr))
+    med_dv = float(np.median(dv))
+    max_idx = int(np.argmax(dv))
+    max_dv = float(dv[max_idx])
+    if max_dv <= max(min_ratio * max(med_dv, 1e-9), 0.12 * float(np.ptp(arr))):
+        return None
+    return max_idx
+
+
+def _isolate_wms_curves(
+    time_s: np.ndarray,
+    input_v: np.ndarray,
+    v_1f: np.ndarray,
+    v_2f: np.ndarray,
+    guard_start_frac: float = 0.06,
+    guard_end_frac: float = 0.03,
+    half_window_frac: float = 0.18,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Dict[str, Any]]:
+    """Roll flyback spikes to index 0 independently per harmonic and crop strictly to the
+    pure `1f` dispersive sine + `2f` Gaussian absorption curve (fixed length across frames).
+
+    Returns `(t_crop, pd_crop, f1_crop, f2_crop, info)`. When no clear flyback spike exists
+    (e.g. flat or pure synthetic waveforms), returns the inputs untouched.
+    """
+    t = np.asarray(time_s, dtype=float)
+    in_arr = np.asarray(input_v, dtype=float)
+    f1 = np.asarray(v_1f, dtype=float)
+    f2 = np.asarray(v_2f, dtype=float)
+    n = len(f1)
+    if n < 128 or len(f2) != n or len(t) != n:
+        return t, in_arr, f1, f2, {"flyback_removed": False}
+
+    fb_1f = _find_flyback_edge_index(f1)
+    fb_2f = _find_flyback_edge_index(f2)
+    if fb_1f is None and fb_2f is None:
+        return t, in_arr, f1, f2, {"flyback_removed": False}
+
+    shift_1f = fb_1f if fb_1f is not None else int(fb_2f)  # type: ignore[arg-type]
+    shift_2f = fb_2f if fb_2f is not None else int(fb_1f)  # type: ignore[arg-type]
+    f1_rot = np.roll(f1, -shift_1f)
+    f2_rot = np.roll(f2, -shift_2f)
+    in_rot = np.roll(in_arr, -shift_1f) if len(in_arr) == n else in_arr
+
+    g0 = max(32, int(round(guard_start_frac * n)))
+    g1 = max(16, int(round(guard_end_frac * n)))
+    if n - g0 - g1 < 64:
+        return t, in_arr, f1_rot, f2_rot, {
+            "flyback_removed": False,
+            "flyback_idx_1f": fb_1f,
+            "flyback_idx_2f": fb_2f,
+        }
+
+    # Locate the real 2f Gaussian lobe strictly inside the flyback-free interior
+    interior_2f = f2_rot[g0 : n - g1]
+    win = max(5, min(21, (len(interior_2f) // 25) | 1))
+    sm_2f = np.convolve(
+        np.pad(interior_2f, win // 2, mode="edge"),
+        np.ones(win, dtype=float) / win,
+        mode="valid",
+    )
+    center = g0 + int(np.argmax(sm_2f))
+
+    # Keep a constant frame length so AdaptiveEMA never resets on 1-sample peak jitter
+    max_avail = n - g0 - g1
+    win_len = min(max(64, int(round(2.0 * half_window_frac * n))), max_avail)
+    lo = max(g0, min(center - win_len // 2, n - g1 - win_len))
+    hi = lo + win_len
+
+    dt = float(np.median(np.diff(t))) if len(t) > 1 else 0.0
+    t_crop = np.arange(win_len, dtype=float) * dt
+    f1_crop = f1_rot[lo:hi]
+    f2_crop = f2_rot[lo:hi]
+    pd_crop = in_rot[lo:hi] if len(in_rot) == n else in_arr
+    return t_crop, pd_crop, f1_crop, f2_crop, {
+        "flyback_removed": True,
+        "flyback_idx_1f": fb_1f,
+        "flyback_idx_2f": fb_2f,
+        "crop_start_idx": int(lo),
+        "crop_end_idx": int(hi),
+        "curve_points": int(win_len),
+    }
+
+
 def _extract_feature_window(
     time_s: np.ndarray,
     values: np.ndarray,
@@ -1796,7 +1885,7 @@ class _AsyncDiskWriter:
                     import wms_autofit as wms
                     r1f_avg = np.asarray(snaps["1f"][1], dtype=float)
                     r2f_avg = np.asarray(snaps["2f"][1], dtype=float)
-                    pd_trace = np.asarray(inv, dtype=float)
+                    pd_trace = np.asarray(job.get("pd_crop", inv), dtype=float)
                     use_warm = self._wms_warm_guess is not None
                     guess = self._wms_warm_guess if use_warm else (0.8, 1.5)
                     res = wms.fit_wms_1f(
@@ -2013,6 +2102,7 @@ def run_capture(
     roll_to_trough: bool = True,
     auto_detect: bool = AUTO_DETECT_DEFAULT,
     auto_wms_fit: bool = DEFAULT_AUTO_WMS_FIT,
+    isolate_features: bool = DEFAULT_ISOLATE_FEATURES,
     timing_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     frame_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     session_holder: Optional[MokuSessionHolder] = None,
@@ -2473,21 +2563,38 @@ def run_capture(
                     if "1f" in cached_dual_trig_lvls:
                         lockin_1f.set_trigger(mode="Auto", source="ProbeA", level=cached_dual_trig_lvls["1f"])
             used_trough = 0
+            crop_info: Dict[str, Any] = {"flyback_removed": False}
+            pd_crop_out: Optional[np.ndarray] = None
+            in_plot_t: np.ndarray = np.asarray(t1, dtype=float)
+            in_plot_v: np.ndarray = np.asarray(in1, dtype=float)
             if roll_to_trough:
                 if capture_mode == "dual":
                     used_trough = cal_trough_idx
                     t_rot, in_rot, mv1_rot, mv2_rot, _ = _roll_frame_to_ramp_start(
                         t1, in1, mv1, mv2, trough_idx=cal_trough_idx
                     )
-                    # Because dual-mode slots trigger in Auto mode independently, align each
-                    # live harmonic to its own EMA reference using circular cross-correlation.
-                    mv1_locked, lag_1f = _align_trace_to_reference(avgs["1f"].mean, mv1_rot, max_lag=None, min_score=0.75)
-                    mv2_locked, lag_2f = _align_trace_to_reference(avgs["2f"].mean, mv2_rot, max_lag=None, min_score=0.75)
-                    results["1f"] = (f1, acq1, ca1, t_rot, in_rot, mv1_locked)
-                    results["2f"] = (f2, acq2, ca2, t_rot, in_rot, mv2_locked)
+                    in_plot_t, in_plot_v = t_rot, in_rot
+                    if isolate_features:
+                        t_c, pd_c, mv1_c, mv2_c, crop_info = _isolate_wms_curves(t_rot, in_rot, mv1_rot, mv2_rot)
+                        if crop_info.get("flyback_removed"):
+                            mv1_locked, lag_1f = _align_trace_to_reference(avgs["1f"].mean, mv1_c, max_lag=24, min_score=0.75)
+                            mv2_locked, lag_2f = _align_trace_to_reference(avgs["2f"].mean, mv2_c, max_lag=24, min_score=0.75)
+                            pd_crop_out = pd_c
+                            results["1f"] = (f1, acq1, ca1, t_c, in_rot, mv1_locked)
+                            results["2f"] = (f2, acq2, ca2, t_c, in_rot, mv2_locked)
+                        else:
+                            mv1_locked, lag_1f = _align_trace_to_reference(avgs["1f"].mean, mv1_rot, max_lag=None, min_score=0.75)
+                            mv2_locked, lag_2f = _align_trace_to_reference(avgs["2f"].mean, mv2_rot, max_lag=None, min_score=0.75)
+                            results["1f"] = (f1, acq1, ca1, t_rot, in_rot, mv1_locked)
+                            results["2f"] = (f2, acq2, ca2, t_rot, in_rot, mv2_locked)
+                    else:
+                        mv1_locked, lag_1f = _align_trace_to_reference(avgs["1f"].mean, mv1_rot, max_lag=None, min_score=0.75)
+                        mv2_locked, lag_2f = _align_trace_to_reference(avgs["2f"].mean, mv2_rot, max_lag=None, min_score=0.75)
+                        results["1f"] = (f1, acq1, ca1, t_rot, in_rot, mv1_locked)
+                        results["2f"] = (f2, acq2, ca2, t_rot, in_rot, mv2_locked)
                     timing_log.record(
                         "trigger_lock_align", 0.0, harmonic="all", frame_id=cycle_count + 1,
-                        details=f"trough={used_trough}; lag_1f={lag_1f}; lag_2f={lag_2f}; mode=dual_xcorr",
+                        details=f"trough={used_trough}; lag_1f={lag_1f}; lag_2f={lag_2f}; mode=dual_xcorr; isolated={crop_info.get('flyback_removed', False)}",
                     )
                 else:
                     shared_trough = _find_ramp_trough_index(in1)
@@ -2497,14 +2604,26 @@ def run_capture(
                     in_locked, mv1_locked, mv2_locked, lag_applied = _lock_frame_pair_to_reference(
                         ref_input_rolled, in_rot, mv1_rot, mv2_rot, trough_idx=0, max_lag=128
                     )
-                    results["1f"] = (f1, acq1, ca1, t_rot, in_locked, mv1_locked)
-                    results["2f"] = (f2, acq2, ca2, t_rot, in_locked, mv2_locked)
+                    in_plot_t, in_plot_v = t_rot, in_locked
+                    if isolate_features:
+                        t_c, pd_c, mv1_c, mv2_c, crop_info = _isolate_wms_curves(t_rot, in_locked, mv1_locked, mv2_locked)
+                        if crop_info.get("flyback_removed"):
+                            pd_crop_out = pd_c
+                            results["1f"] = (f1, acq1, ca1, t_c, in_locked, mv1_c)
+                            results["2f"] = (f2, acq2, ca2, t_c, in_locked, mv2_c)
+                        else:
+                            results["1f"] = (f1, acq1, ca1, t_rot, in_locked, mv1_locked)
+                            results["2f"] = (f2, acq2, ca2, t_rot, in_locked, mv2_locked)
+                    else:
+                        results["1f"] = (f1, acq1, ca1, t_rot, in_locked, mv1_locked)
+                        results["2f"] = (f2, acq2, ca2, t_rot, in_locked, mv2_locked)
                     timing_log.record(
                         "trigger_lock_align", 0.0, harmonic="all", frame_id=cycle_count + 1,
-                        details=f"trough={used_trough}; lag_samples={lag_applied}; mode=single_input_ref",
+                        details=f"trough={used_trough}; lag_samples={lag_applied}; mode=single_input_ref; isolated={crop_info.get('flyback_removed', False)}",
                     )
             else:
                 t_zero = np.asarray(t1, dtype=float) - float(t1[0])
+                in_plot_t, in_plot_v = t_zero, in1
                 results["1f"] = (f1, acq1, ca1, t_zero, in1, mv1)
                 results["2f"] = (f2, acq2, ca2, t_zero, in2, mv2)
 
@@ -2551,17 +2670,24 @@ def run_capture(
                 "2f_t_peak_ms": float(results["2f"][3][int(np.argmax(results["2f"][5]))] * 1e3),
                 "input_peak_mv": float(np.max(results["1f"][4]) * 1e3),
                 "trigger_note": active_trigger_note,
+                "flyback_removed": bool(crop_info.get("flyback_removed", False)),
+                "flyback_idx_1f": crop_info.get("flyback_idx_1f"),
+                "flyback_idx_2f": crop_info.get("flyback_idx_2f"),
+                "crop_start_idx": crop_info.get("crop_start_idx"),
+                "crop_end_idx": crop_info.get("crop_end_idx"),
+                "curve_points": int(len(results["1f"][5])),
             }
             writer.submit({
                 "cycle_count": cycle_count, "session_cycles": session_cycles,
                 "cycle_dt": dt, "cycle_results": results, "avg_snapshots": snaps, "avg_meta": meta,
                 "frame_meta": frame_meta,
+                "pd_crop": (pd_crop_out if pd_crop_out is not None else results["1f"][4]),
             })
             if frame_callback:
                 frame_callback({
                     "cycle": cycle_count, "kept_folders": min(len(saved_folders) + 1, MAX_SAVED_TIMESTAMP_FOLDERS),
                     "folder": dt.strftime("%Y-%m-%d_%H-%M-%S_%f"),
-                    "time_s": results["1f"][3], "input_v": results["1f"][4],
+                    "time_s": in_plot_t, "input_v": in_plot_v,
                     "1f_avg_t": snaps["1f"][0], "1f_avg": snaps["1f"][1],
                     "2f_avg_t": snaps["2f"][0], "2f_avg": snaps["2f"][1],
                     "1f_raw_t": results["1f"][3], "1f_raw": results["1f"][5],
@@ -2633,6 +2759,7 @@ def launch_gui(
     display_offset_ms: float = DEFAULT_DISPLAY_OFFSET_MS,
     auto_detect: bool = AUTO_DETECT_DEFAULT,
     auto_wms_fit: bool = DEFAULT_AUTO_WMS_FIT,
+    isolate_features: bool = DEFAULT_ISOLATE_FEATURES,
 ) -> None:
     import tkinter as tk
     from tkinter import ttk
@@ -3095,6 +3222,7 @@ def launch_gui(
                     roll_to_trough=use_roll,
                     auto_detect=use_auto,
                     auto_wms_fit=auto_wms_fit,
+                    isolate_features=isolate_features,
                     frame_callback=on_frame,
                     session_holder=session_holder,
                     state_callback=lambda k, t: ui_events.put(("conn", (k, t))),
@@ -3216,9 +3344,10 @@ def launch_gui(
                 targets[k] = (np.linspace(tk[0] if len(tk) else 0.0, tk[-1] if len(tk) else CAPTURE_SPAN_MS, len(yk)), yk)
 
         need_full = not blit_state["ready"] or blit_state["bg"] is None
-        if len(t_base_ms) >= 2:
-            new_bmin = float(t_base_ms[0] + disp_offset_ms)
-            new_bmax = float(t_base_ms[-1] + disp_offset_ms)
+        t_harm_ms = targets["1f_avg"][0]
+        if len(t_harm_ms) >= 2:
+            new_bmin = float(t_harm_ms[0])
+            new_bmax = float(t_harm_ms[-1])
             was_full = abs(zoom_state["xmin"] - active_bounds["xmin"]) < 0.05 and abs(zoom_state["xmax"] - active_bounds["xmax"]) < 0.05
             if abs(new_bmin - active_bounds["xmin"]) > 1e-4 or abs(new_bmax - active_bounds["xmax"]) > 1e-4:
                 need_full = True
@@ -3264,7 +3393,10 @@ def launch_gui(
                 ):
                     p["ax"].set_ylim(new_lo, new_hi)
                     need_full = True
-                p["ax"].set_xlim(zoom_state["xmin"], zoom_state["xmax"])
+                if key == "input" and len(t_arr) >= 2:
+                    p["ax"].set_xlim(float(t_arr[0]), float(t_arr[-1]))
+                else:
+                    p["ax"].set_xlim(zoom_state["xmin"], zoom_state["xmax"])
 
                 pk_disp, tpk_disp = _compute_peak_stats_mv(t_arr, y_start)
                 p["peak_pt"].set_data([tpk_disp] if tpk_disp is not None else [], [pk_disp] if pk_disp is not None else [])
@@ -3454,6 +3586,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-roll", action="store_true", help="Disable circular trough roll alignment")
     parser.add_argument("--no-auto-detect", action="store_true", help="Disable automatic input frequency detection and tuning")
     parser.add_argument("--no-auto-wms-fit", action="store_true", help="Disable automatic per-frame WMS-1f Voigt processing")
+    parser.add_argument("--no-isolate", action="store_true", help="Keep full raw frame including ramp flyback spikes")
     parser.add_argument(
         "--output-root",
         type=Path,
@@ -3483,6 +3616,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         display_offset_ms=args.display_offset_ms,
         auto_detect=not args.no_auto_detect,
         auto_wms_fit=not args.no_auto_wms_fit,
+        isolate_features=not args.no_isolate,
     )
     return 0
 
