@@ -82,11 +82,14 @@ def test_timing_log_and_report_generation(tmp_path: Path) -> None:
     assert total_s >= 0.0
 
     payload = app._write_timing_reports(
-        tmp_path, "unit_task", "completed", completed_cycles=2, kept_folders=2, total_elapsed_s=total_s, details="ok"
+        tmp_path, "unit_task", "completed", completed_cycles=2, kept_folders=2, total_elapsed_s=total_s,
+        details="ok", last_frame_id=42,
     )
     summary = json.loads((tmp_path / "timing_summary.json").read_text(encoding="utf-8"))
     assert summary["task_id"] == "unit_task"
     assert summary["status"] == "completed"
+    assert summary["completed_cycles"] == 2
+    assert summary["last_frame_id"] == 42
     assert np.isclose(summary["avg_1f_acq_s"], 0.32)
     assert np.isclose(summary["avg_2f_acq_s"], 0.33)
     assert np.isclose(summary["avg_cycle_acq_s"], 0.65)

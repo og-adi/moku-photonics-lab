@@ -162,7 +162,22 @@ Combines real measured acquisition timings (**Dec 23, 2026** live Moku:Go runs),
 | **Overlapped effective cycle time\*** | **`~1.162 s`** *(acq-bound)* | **`~0.725 s`** *(acq-bound)* | Background processing (`~289 ms`) < acquisition (`725–1,162 ms`) |
 | **Sequential total (Acq + WMS, no overlap)\*** | `~1.451–1.471 s` | `~1.014–1.034 s` | Estimated serial sum (e.g. offline post-processing) |
 
-*\*Derived from combining the Dec 23 live Moku:Go acquisition logs and the Dec 29 local `1,024-pt` WMS benchmark (disk CSV writes add negligible time relative to acquisition). Every run automatically writes its own live measured tables to `timing_report.md`, `timing_summary.json`, and `timing_summary.csv` inside `work results\lockin_only\`.*
+*\*Derived from combining the Dec 23 live Moku:Go acquisition logs and the Dec 29 local `1,024-pt` WMS benchmark. Every run automatically writes its own live measured tables to `timing_report.md`, `timing_summary.json`, and `timing_summary.csv` inside `work results\lockin_only\`.*
+
+#### Latest Live End-to-End `dual` Run (`20261230_181955_078663`, Dec 30, 2026 — 35 cycles)
+
+Measured with `AUTO_DUAL_RAMP_CHECK_CYCLES = 10`, cached-chunk window flush (`every 50`), passive drift watcher, no-op recalibration skip, and auto WMS-1f processing active:
+
+| Metric | Mean | Median (p50) | Total |
+| --- | ---: | ---: | ---: |
+| **Acquisition Cycle (`1f + 2f`)** | **`552.05 ms`** (`1f: 319.6 ms`, `2f: 231.3 ms`) | `578.27 ms` | `19.87 s` |
+| **Disk Write / Frame (all CSVs + Meta)** | **`37.80 ms`** | `32.79 ms` | `1.32 s` |
+| **Rolling 100-Frame CSV Flush** | **`4.19 ms`** *(down from `559.17 ms`)* | `4.19 ms` | `0.008 s` |
+| **WMS-1f Processing (Fit + JSON + PNG)** | `493.92 ms` *(steady: `478.44 ms`)* | `461.98 ms` | `17.29 s` |
+| **Total Processing (Disk + WMS)** | **`531.73 ms`** *(overlapped behind acq)* | `504.33 ms` | `18.61 s` |
+| **`auto_freq_detect` (every 10 cycles)** | `1,557.74 ms` *(down from `1,791.50 ms`)* | `1,664.99 ms` | `7.79 s` (`5` calls) |
+| **`trigger_calibration_acquisition`** | `91.66 ms` *(no-op recal skipped)* | `91.66 ms` | `0.183 s` (`2` calls) |
+| **Total Wall-Clock Run Time** | — | — | **`42.95 s`** (`0.815 cyc/s` incl. cold start) |
 
 ---
 

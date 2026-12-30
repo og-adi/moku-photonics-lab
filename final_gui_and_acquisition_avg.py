@@ -38,7 +38,7 @@ SAMPLE_COUNT = 1024
 MAX_AVERAGE_FRAMES = 100
 MAX_WINDOW_FRAMES = 100
 MAX_SAVED_TIMESTAMP_FOLDERS = 100
-DEFAULT_WINDOW_WRITE_EVERY = 10
+DEFAULT_WINDOW_WRITE_EVERY = 50
 CAPTURE_MODES = ("single", "dual")
 DEFAULT_CAPTURE_MODE = "single"
 DEFAULT_ISOLATE_FEATURES = True
@@ -84,7 +84,9 @@ AUTO_MAX_FILTER_HZ = 100_000.0
 AUTO_MIN_SNR_DB = 12.0
 AUTO_SHIFT_CONFIRM_FRAMES = 3
 AUTO_REDETECT_COOLDOWN_CYCLES = 5
-AUTO_DUAL_RAMP_CHECK_CYCLES = 10    # periodic Input1 ramp/carrier re-check in dual mode (~7 s)
+AUTO_DUAL_RAMP_CHECK_CYCLES = 10    # periodic Input1 ramp/carrier safety check in dual mode (~7 s)
+AUTO_DUAL_DRIFT_CONFIRM_FRAMES = 3
+AUTO_DUAL_MIN_XCORR_SCORE = 0.60
 
 APP_TITLE = "Photonics Lab · Photodetector"
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
@@ -413,6 +415,7 @@ def _detect_input_signal_profile(
     fallback_f1_hz: float = SINE_FREQUENCY_HZ,
     fallback_span_s: float = CAPTURE_SPAN_S,
     fallback_filter_hz: float = LOCKIN_FILTER_HZ,
+    skip_fine_if_unchanged: bool = False,
 ) -> Dict[str, Any]:
     """Automatically probe Input 1 across slow + wide + fine spans to identify ramp & carrier frequencies."""
     single_mon = capture_mode == "dual"
@@ -465,26 +468,34 @@ def _detect_input_signal_profile(
         coarse_hz, coarse_snr = _estimate_dominant_peak_hz(
             t_fast, v_fast, 3_000.0, AUTO_MAX_MOD_HZ, detrend_ramp=True, min_snr_db=AUTO_MIN_SNR_DB, check_subharmonic=True
         )
-
         # 3. Mid-band fallback (250 Hz–20 kHz) when fast 1 ms probe misses lower-frequency carriers
         if coarse_hz is None:
             t_mid, v_mid = _probe_frame(AUTO_MID_PROBE_SPAN_S, "mid")
             coarse_hz, coarse_snr = _estimate_dominant_peak_hz(
                 t_mid, v_mid, AUTO_MIN_MOD_HZ, 22_000.0, detrend_ramp=True, min_snr_db=AUTO_MIN_SNR_DB, check_subharmonic=True
             )
-
-        # 4. Fine zoom probe (~40 full carrier cycles, zero aliasing, sub-bin precision)
+        # 4. Fine zoom probe (~40 full carrier cycles, zero aliasing, sub-bin precision).
+        # During periodic mid-run re-checks, skip the 3rd hardware probe if coarse still matches fallback_f1_hz.
         raw_mod_hz: Optional[float] = None
         mod_snr = coarse_snr
         if coarse_hz is not None:
-            fine_span_s = float(np.clip(40.0 / coarse_hz, 0.0005, 0.1))
-            t_fine, v_fine = _probe_frame(fine_span_s, "fine")
-            fine_hz, fine_snr = _estimate_dominant_peak_hz(
-                t_fine, v_fine, max(AUTO_MIN_MOD_HZ, 0.55 * coarse_hz), min(AUTO_MAX_MOD_HZ, 1.45 * coarse_hz),
-                detrend_ramp=True, min_snr_db=max(8.0, AUTO_MIN_SNR_DB - 2.0), check_subharmonic=False,
+            near_current = (
+                skip_fine_if_unchanged
+                and fallback_f1_hz > 0.0
+                and abs(coarse_hz - fallback_f1_hz) <= 0.03 * fallback_f1_hz
             )
-            raw_mod_hz = fine_hz if fine_hz is not None else coarse_hz
-            mod_snr = fine_snr if fine_hz is not None else coarse_snr
+            if near_current:
+                raw_mod_hz = float(fallback_f1_hz)
+                mod_snr = coarse_snr
+            else:
+                fine_span_s = float(np.clip(40.0 / coarse_hz, 0.0005, 0.1))
+                t_fine, v_fine = _probe_frame(fine_span_s, "fine")
+                fine_hz, fine_snr = _estimate_dominant_peak_hz(
+                    t_fine, v_fine, max(AUTO_MIN_MOD_HZ, 0.55 * coarse_hz), min(AUTO_MAX_MOD_HZ, 1.45 * coarse_hz),
+                    detrend_ramp=True, min_snr_db=max(8.0, AUTO_MIN_SNR_DB - 2.0), check_subharmonic=False,
+                )
+                raw_mod_hz = fine_hz if fine_hz is not None else coarse_hz
+                mod_snr = fine_snr if fine_hz is not None else coarse_snr
     finally:
         # Always restore hardware timebase from the fast/fine probe back to the
         # ramp-matched capture_span_s so it can never stay stuck at e.g. 5 ms!
@@ -638,6 +649,44 @@ def _estimate_frame_lag_samples(
     return best_idx if best_idx <= n // 2 else best_idx - n
 
 
+def _estimate_frame_lag_and_score(
+    reference: Optional[np.ndarray],
+    current: np.ndarray,
+    max_lag: Optional[int] = None,
+    min_score: float = 0.75,
+) -> Tuple[int, float]:
+    """Return `(lag_samples, best_xcorr_score)` for circular FFT phase alignment."""
+    if reference is None:
+        return 0, 1.0
+    ref = np.asarray(reference, dtype=float)
+    cur = np.asarray(current, dtype=float)
+    n = min(len(ref), len(cur))
+    if n < 32 or len(ref) != len(cur):
+        return 0, 1.0
+    ref_z = ref[:n] - float(np.mean(ref[:n]))
+    cur_z = cur[:n] - float(np.mean(cur[:n]))
+    ref_norm = float(np.linalg.norm(ref_z))
+    cur_norm = float(np.linalg.norm(cur_z))
+    if ref_norm < 1e-12 or cur_norm < 1e-12:
+        return 0, 1.0
+
+    cc = np.fft.irfft(np.fft.rfft(ref_z) * np.conj(np.fft.rfft(cur_z)), n=n)
+    scores = cc / (ref_norm * cur_norm)
+    if max_lag is not None:
+        limit = min(int(max_lag), n // 2)
+        allowed = np.zeros(n, dtype=bool)
+        allowed[: limit + 1] = True
+        if limit > 0:
+            allowed[n - limit :] = True
+        scores = np.where(allowed, scores, -np.inf)
+
+    best_idx = int(np.argmax(scores))
+    best_score = float(scores[best_idx])
+    if best_score < min_score:
+        return 0, best_score
+    return (best_idx if best_idx <= n // 2 else best_idx - n), best_score
+
+
 def _align_trace_to_reference(
     reference: Optional[np.ndarray],
     current: np.ndarray,
@@ -646,9 +695,7 @@ def _align_trace_to_reference(
 ) -> Tuple[np.ndarray, int]:
     """Circularly shift a single trace to match a reference trace phase."""
     cur = np.asarray(current, dtype=float)
-    if reference is None or len(reference) != len(cur):
-        return cur, 0
-    lag = _estimate_frame_lag_samples(reference, cur, max_lag=max_lag, min_score=min_score)
+    lag, _score = _estimate_frame_lag_and_score(reference, cur, max_lag=max_lag, min_score=min_score)
     return (np.roll(cur, lag) if lag != 0 else cur), lag
 
 
@@ -1024,6 +1071,7 @@ def _build_timing_report_md(
 def _write_timing_reports(
     output_root: Path, task_id: str, status: str, completed_cycles: int,
     kept_folders: int, total_elapsed_s: float, details: str, print_summary: bool = False,
+    last_frame_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     snap = LATEST_TIMING_TRACKER.snapshot()
     stage_stats, proc = _summarize_task_timings(output_root / "task_timing.csv", task_id)
@@ -1051,6 +1099,7 @@ def _write_timing_reports(
         "generated_at": datetime.now().astimezone().isoformat(timespec="microseconds"),
         "status": status,
         "completed_cycles": completed_cycles,
+        "last_frame_id": last_frame_id if last_frame_id is not None else completed_cycles,
         "kept_timestamp_folders": kept_folders,
         "max_timestamp_folders": MAX_SAVED_TIMESTAMP_FOLDERS,
         "avg_input_acq_s": snap["avg_input_s"],
@@ -1204,20 +1253,42 @@ class AdaptiveEMATraceAverage:
         self.frame_count += 1
 
 
+def _format_frame_csv_chunk(
+    frame_id: int, captured_at: str, harmonic: str, freq_hz: float,
+    acq_s: float, time_s: np.ndarray, values: np.ndarray,
+) -> str:
+    prefix = f"{frame_id},{captured_at},{harmonic},{freq_hz},{acq_s:.9f},"
+    return "".join(
+        f"{prefix}{i},{time_s[i]:.12g},{values[i]:.12g}\n"
+        for i in range(len(time_s))
+    )
+
+
 class RollingUnaveragedWindow:
     def __init__(self, max_frames: int = MAX_WINDOW_FRAMES) -> None:
         self.max_frames = min(max(1, max_frames), MAX_WINDOW_FRAMES)
         self.entries: Deque[Tuple[int, str, str, float, float, np.ndarray, np.ndarray]] = deque(
             maxlen=self.max_frames
         )
+        self.csv_chunks: Deque[str] = deque(maxlen=self.max_frames)
 
     def add(
         self, frame_id: int, captured_at: str, harmonic: str, frequency_hz: float,
         acq_s: float, time_s: np.ndarray, values: np.ndarray,
+        csv_chunk: Optional[str] = None,
     ) -> None:
-        self.entries.append(
-            (frame_id, captured_at, harmonic, frequency_hz, acq_s, time_s.copy(), values.copy())
+        ts_c = time_s.copy()
+        val_c = values.copy()
+        self.entries.append((frame_id, captured_at, harmonic, frequency_hz, acq_s, ts_c, val_c))
+        self.csv_chunks.append(
+            csv_chunk if csv_chunk is not None else _format_frame_csv_chunk(
+                frame_id, captured_at, harmonic, frequency_hz, acq_s, ts_c, val_c
+            )
         )
+
+    def clear(self) -> None:
+        self.entries.clear()
+        self.csv_chunks.clear()
 
     @property
     def frame_count(self) -> int:
@@ -1454,28 +1525,29 @@ def _validate_monitor_frame(data: Dict[str, Sequence[float]]) -> Tuple[np.ndarra
 def _write_single_frame_csv(
     path: Path, frame_id: int, captured_at: str, harmonic: str, freq_hz: float,
     acq_s: float, time_s: np.ndarray, values: np.ndarray,
-) -> None:
+) -> str:
+    chunk = _format_frame_csv_chunk(frame_id, captured_at, harmonic, freq_hz, acq_s, time_s, values)
     tmp = path.with_suffix(".csv.tmp")
     with tmp.open("w", newline="", encoding="utf-8") as cf:
-        w = csv.writer(cf)
-        w.writerow(FRAME_FIELDS)
-        w.writerows(
-            [[frame_id, captured_at, harmonic, freq_hz, f"{acq_s:.9f}", i, f"{time_s[i]:.12g}", f"{values[i]:.12g}"] for i in range(len(time_s))]
-        )
+        cf.write(",".join(FRAME_FIELDS) + "\n")
+        cf.write(chunk)
     tmp.replace(path)
+    return chunk
 
 
 def _write_unaveraged_window_csv(path: Path, window: RollingUnaveragedWindow) -> None:
     tmp = path.with_suffix(".csv.tmp")
-    with tmp.open("w", newline="", encoding="utf-8") as cf:
-        w = csv.writer(cf)
-        w.writerow(FRAME_FIELDS)
-        rows = [
-            [fid, ca, h, fhz, f"{acq:.9f}", i, f"{ts[i]:.12g}", f"{vals[i]:.12g}"]
+    chunks = (
+        window.csv_chunks
+        if len(window.csv_chunks) == len(window.entries)
+        else [
+            _format_frame_csv_chunk(fid, ca, h, fhz, acq, ts, vals)
             for fid, ca, h, fhz, acq, ts, vals in window.entries
-            for i in range(len(ts))
         ]
-        w.writerows(rows)
+    )
+    with tmp.open("w", newline="", encoding="utf-8") as cf:
+        cf.write(",".join(FRAME_FIELDS) + "\n")
+        cf.writelines(chunks)
     tmp.replace(path)
 
 
@@ -1510,7 +1582,11 @@ def _configure_lockin(
             lambda: lockin.set_frontend(channel=1, coupling=INPUT_COUPLING, impedance=INPUT_IMPEDANCE, attenuation=INPUT_ATTENUATION),
             harmonic=harmonic_label,
         )
-    _timed(timing_log, "configure_demodulation", lambda: lockin.set_demodulation(mode="Internal", frequency=lo_frequency_hz, phase=LOCKIN_PHASE_DEG), harmonic=harmonic_label)
+    _timed(
+        timing_log, "configure_demodulation",
+        lambda: lockin.set_demodulation(mode="Internal", frequency=lo_frequency_hz, phase=LOCKIN_PHASE_DEG),
+        harmonic=harmonic_label,
+    )
     flt = _timed(timing_log, "configure_filter", lambda: lockin.set_filter(corner_frequency=filter_hz, slope=LOCKIN_FILTER_SLOPE), harmonic=harmonic_label)
     _timed(timing_log, "configure_polar_mode", lambda: lockin.set_polar_mode(range=POLAR_RANGE), harmonic=harmonic_label)
     _timed(timing_log, "configure_outputs", lambda: lockin.set_outputs(main="R", aux="Theta"), harmonic=harmonic_label)
@@ -1667,7 +1743,7 @@ class _AsyncDiskWriter:
                 tmp.replace(p)
 
             _timed(self.timing_log, "save_averaged_frame", _save_avg, harmonic=h, frame_id=cid)
-            _timed(
+            raw_chunk = _timed(
                 self.timing_log,
                 "save_raw_frame",
                 lambda h=h, fhz=fhz, acq=acq, ca=ca, ts=ts, mv=mv: _write_single_frame_csv(
@@ -1676,7 +1752,7 @@ class _AsyncDiskWriter:
                 harmonic=h,
                 frame_id=cid,
             )
-            self.windows[h].add(cid, ca, h, fhz, acq, ts, mv)
+            self.windows[h].add(cid, ca, h, fhz, acq, ts, mv, csv_chunk=raw_chunk)
         if scid % self.write_every == 0:
             for h in ("1f", "2f"):
                 _timed(self.timing_log, "save_unaveraged_window_csv", lambda h=h: _write_unaveraged_window_csv(self.win_paths[h], self.windows[h]), harmonic=h, frame_id=cid)
@@ -1988,6 +2064,8 @@ def run_capture(
     ref_input_rolled: Optional[np.ndarray] = None
     cur_freq = active_f1_hz
     shift_monitor = _InputFrequencyShiftMonitor()
+    dual_drift_streak = 0
+    cached_dual_trig_lvls: Dict[str, float] = {}
 
     def _emit_state(kind: str, text: str) -> None:
         if state_callback is not None:
@@ -2051,11 +2129,13 @@ def run_capture(
             cal_frames = []
             cal_times = []
             for idx in range(TRIGGER_CALIBRATION_FRAMES):
+                t_cal0 = time.perf_counter()
                 raw_cal = lockin_1f.get_data(wait_reacquire=True, timeout=GET_DATA_TIMEOUT_S)
+                cal_dur = time.perf_counter() - t_cal0
                 t_cal, v_cal = _validate_single_monitor_frame(raw_cal) if capture_mode == "dual" else _validate_monitor_frame(raw_cal)[:2]
                 cal_times.append(t_cal)
                 cal_frames.append(v_cal)
-                timing_log.record("trigger_calibration_acquisition", 0.0, harmonic="calibration", frame_id=idx + 1)
+                timing_log.record("trigger_calibration_acquisition", cal_dur, harmonic="calibration", frame_id=idx + 1)
             cal_input_t = cal_times[-1].copy()
             cal_input_v = cal_frames[-1].copy()
             cal_trough_idx = _find_ramp_trough_index(cal_input_v)
@@ -2065,6 +2145,7 @@ def run_capture(
                 lockin_1f.set_trigger(mode="Auto", source="ProbeA", level=0.0)
                 lockin_2f.set_trigger(mode="Auto", source="ProbeA", level=0.0)
                 trig_lvls = _calibrate_dual_output_triggers(lockin_1f, lockin_2f, timing_log)
+                cached_dual_trig_lvls.update(trig_lvls)
                 prof["trigger_note"] = f"1f {trig_lvls['1f']*1e3:.1f} mV · 2f {trig_lvls['2f']*1e3:.1f} mV"
             else:
                 in_lvl = _calibrate_near_peak_trigger(cal_frames, [("input", lockin_1f)], timing_log)
@@ -2211,17 +2292,19 @@ def run_capture(
             if abs(active_span_s - CAPTURE_SPAN_S) > max(0.0005, 0.02 * CAPTURE_SPAN_S):
                 for h in ("1f", "2f"):
                     avgs[h].reset()
-                    windows[h].entries.clear()
+                    windows[h].clear()
                     _sync_from_existing_raw_window(win_paths[h], avgs[h], windows[h], expected_span_s=active_span_s)
 
             cal_frames = []
             cal_times = []
             for idx in range(TRIGGER_CALIBRATION_FRAMES):
+                t_cal0 = time.perf_counter()
                 raw_cal = lockin_1f.get_data(wait_reacquire=False, timeout=GET_DATA_TIMEOUT_S)
+                cal_dur = time.perf_counter() - t_cal0
                 t_cal, v_cal = _validate_single_monitor_frame(raw_cal) if capture_mode == "dual" else _validate_monitor_frame(raw_cal)[:2]
                 cal_times.append(t_cal)
                 cal_frames.append(v_cal)
-                timing_log.record("trigger_calibration_acquisition", 0.0, harmonic="calibration", frame_id=idx + 1)
+                timing_log.record("trigger_calibration_acquisition", cal_dur, harmonic="calibration", frame_id=idx + 1)
             cal_input_t = cal_times[-1].copy()
             cal_input_v = cal_frames[-1].copy()
             cal_trough_idx = _find_ramp_trough_index(cal_input_v)
@@ -2243,6 +2326,7 @@ def run_capture(
                     details=f"cal_input_peak_v={float(np.max(np.concatenate(cal_frames))):.6g}; reason=single_monitor_slot",
                 )
                 trig_lvls = _calibrate_dual_output_triggers(lockin_1f, lockin_2f, timing_log)
+                cached_dual_trig_lvls.update(trig_lvls)
                 _emit_profile({
                     "detected": True, "mod_detected": True, "ramp_detected": active_ramp_hz is not None,
                     "f_1f_hz": active_f1_hz, "f_2f_hz": active_f2_hz, "f_ramp_hz": active_ramp_hz,
@@ -2340,25 +2424,54 @@ def run_capture(
                 auto_detect
                 and capture_mode == "dual"
                 and lockin_2f is not None
-                and session_cycles > 0
-                and session_cycles % AUTO_DUAL_RAMP_CHECK_CYCLES == 0
             ):
-                # Dual MIM uses ProbeA for MainOutput; periodically peek at Input1 to catch
-                # external waveform-generator ramp or carrier knob changes automatically.
-                lockin_1f.set_monitor(1, "Input1")
-                new_prof = _detect_input_signal_profile(
-                    lockin_1f, capture_mode="dual", timing_log=timing_log,
-                    fallback_f1_hz=active_f1_hz, fallback_span_s=active_span_s, fallback_filter_hz=active_filter_hz,
-                )
-                changed = (
-                    abs(float(new_prof["f_1f_hz"]) - active_f1_hz) > max(1.0, 0.002 * active_f1_hz)
-                    or abs(float(new_prof["capture_span_s"]) - active_span_s) > max(0.0005, 0.02 * active_span_s)
-                )
-                _apply_detected_profile(
-                    new_prof, reconfigure_hw=changed, recalibrate_trigger=True, reset_avgs=changed
-                )
-                if changed:
-                    continue
+                should_recheck = False
+                if avgs["1f"].frame_count >= 5:
+                    # Zero-cost passive drift watcher: only peek at Input 1 when the live 1f
+                    # trace stops correlating with its EMA reference or collapses in amplitude.
+                    _lag_probe, corr_1f = _estimate_frame_lag_and_score(
+                        avgs["1f"].mean, mv1, max_lag=None, min_score=AUTO_DUAL_MIN_XCORR_SCORE
+                    )
+                    ref_ptp = float(np.ptp(avgs["1f"].mean)) if avgs["1f"].mean is not None else 0.0
+                    cur_ptp = float(np.ptp(mv1))
+                    collapsed = ref_ptp > 1e-3 and cur_ptp < 0.30 * ref_ptp
+                    if corr_1f < AUTO_DUAL_MIN_XCORR_SCORE or collapsed:
+                        dual_drift_streak += 1
+                    else:
+                        dual_drift_streak = 0
+                    if dual_drift_streak >= AUTO_DUAL_DRIFT_CONFIRM_FRAMES:
+                        dual_drift_streak = 0
+                        should_recheck = True
+                # Periodic safety check every AUTO_DUAL_RAMP_CHECK_CYCLES (default 10)
+                periodic_only = False
+                if (
+                    not should_recheck
+                    and session_cycles > 0
+                    and AUTO_DUAL_RAMP_CHECK_CYCLES > 0
+                    and session_cycles % AUTO_DUAL_RAMP_CHECK_CYCLES == 0
+                ):
+                    should_recheck = True
+                    periodic_only = True
+                if should_recheck:
+                    lockin_1f.set_monitor(1, "Input1")
+                    new_prof = _detect_input_signal_profile(
+                        lockin_1f, capture_mode="dual", timing_log=timing_log,
+                        fallback_f1_hz=active_f1_hz, fallback_span_s=active_span_s, fallback_filter_hz=active_filter_hz,
+                        skip_fine_if_unchanged=periodic_only,
+                    )
+                    changed = (
+                        abs(float(new_prof["f_1f_hz"]) - active_f1_hz) > max(1.0, 0.002 * active_f1_hz)
+                        or abs(float(new_prof["capture_span_s"]) - active_span_s) > max(0.0005, 0.02 * active_span_s)
+                    )
+                    if changed:
+                        _apply_detected_profile(
+                            new_prof, reconfigure_hw=True, recalibrate_trigger=True, reset_avgs=True
+                        )
+                        continue
+                    # Nothing actually changed: restore MainOutput + cached trigger with ZERO extra get_data frames!
+                    lockin_1f.set_monitor(1, "MainOutput")
+                    if "1f" in cached_dual_trig_lvls:
+                        lockin_1f.set_trigger(mode="Auto", source="ProbeA", level=cached_dual_trig_lvls["1f"])
             used_trough = 0
             if roll_to_trough:
                 if capture_mode == "dual":
@@ -2498,8 +2611,8 @@ def run_capture(
         total_s = timing_log.finish(status, final_details)
         try:
             _write_timing_reports(
-                universal_root, task_id, status, cycle_count, len(saved_folders), total_s, final_details,
-                print_summary=True,
+                universal_root, task_id, status, session_cycles, len(saved_folders), total_s, final_details,
+                print_summary=True, last_frame_id=cycle_count,
             )
         except Exception as exc:
             _log_err("timing-report", exc)
