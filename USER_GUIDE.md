@@ -203,9 +203,10 @@ Configuration constants live at the top of both [final_gui_and_acquisition_avg.p
 | `POLAR_RANGE` | `"10Vpp"` | Polar output range. |
 | `LOCKIN_MAIN_GAIN_DB` | `3.0` | Main output (`R`) gain in dB. |
 | `INPUT_ATTENUATION` | `"14dB"` | Input 1 attenuation (`0dB` / `14dB` / etc.). |
-| `CAPTURE_SPAN_S` | `0.01` (`avg`) / `0.1` (`unavg`) | Capture window duration in seconds (fixed `1,024` samples). |
-| `MAX_SAVED_TIMESTAMP_FOLDERS` | `100` | Maximum timestamp folders retained before pruning oldest. |
-| `DEFAULT_WINDOW_WRITE_EVERY` | `10` | Flush interval (cycles) for `raw_unaveraged_data/*.csv` (`avg` script only). |
+| `CAPTURE_SPAN_S` | `0.1` (`100 ms`, auto-scaled when `Auto Freq` detects ramp) | `0.1` (`100 ms`) |
+| `MAX_SAVED_TIMESTAMP_FOLDERS` | `100` | `100` |
+| `DEFAULT_WINDOW_WRITE_EVERY` | `50` (`4.2 ms` cached-chunk flush) | — |
+| `AUTO_DUAL_RAMP_CHECK_CYCLES` | `10` (plus `0 ms` passive drift watcher) | — |
 
 > **Tip:** If you change `CAPTURE_SPAN_S` in `final_gui_and_acquisition_avg.py`, existing `raw_unaveraged_data/*.csv` frames with a different span are automatically skipped during hydration so averages are never corrupted or clamped across mismatched timebases.
 
@@ -222,7 +223,7 @@ Configuration constants live at the top of both [final_gui_and_acquisition_avg.p
 | `ModuleNotFoundError: No module named 'tkinter'` | Python installed without Tcl/Tk support. | Re-run Python installer → Modify → check **tcl/tk and IDLE**. |
 | `mokucli` not found | `mokucli` is not on `PATH`. | Install Moku CLI or set `$env:MOKU_CLI_PATH` to the executable path. |
 | Plot looks empty before clicking Start | No cached folders exist in `work results\lockin_only\`. | Normal on a fresh install; click **Start Capture** to acquire live frames. |
-| Slow throughput every 10 cycles (`avg` mode) | Flushing `1f_100_frames.csv` and `2f_100_frames.csv` (~460 ms each). | Pass `--window-write-every 50`, lower `--average-frames`, or run `unavg.py`. |
+| Slow periodic writes (`avg` mode) | Old versions rewrote 200k CSV rows every 10 cycles (~559 ms). | Already fixed: cached-chunk flush runs in **`~4.2 ms`** every `50` cycles. |
 
 ---
 
@@ -235,12 +236,13 @@ All tests run offline using mocked `LockInAmp` objects:
 python -m pytest -v
 ```
 
-Coverage (**78 offline tests**):
-- `tests/test_active_guis.py` — End-to-end `final_gui_and_acquisition_avg.py` and `unavg.py` tests (including 6-file per-frame folder checks & `frame_meta.json`).
+Coverage (**80 offline tests**):
+- `tests/test_active_guis.py` — End-to-end `final_gui_and_acquisition_avg.py` and `unavg.py` tests (including 8-file per-frame folder checks & `frame_meta.json`).
 - `tests/test_adaptive_ema.py` — `AdaptiveEMATraceAverage` noise floor, step jumps, and validation.
 - `tests/test_alignment_and_trigger.py` — Trough rolling, FFT cross-correlation lag lock, and near-peak trigger clamping.
 - `tests/test_auto_freq_detect.py` — Automatic unaliased carrier/ramp detection, mid-run shift tracking, and timebase restoration.
+- `tests/test_dual_drift_watcher.py` — Passive `dual` drift watcher, cycle-10 safety check, and no-op recalibration skip.
 - `tests/test_session_and_modes.py` — Warm session reuse, `single` vs. `dual` MIM modes, and clean release.
-- `tests/test_storage_and_timing.py` — `_AsyncDiskWriter`, `1f_raw.csv`/`2f_raw.csv`/`frame_meta.json`, tail-only reader, pruning, and timing telemetry.
+- `tests/test_storage_and_timing.py` — `_AsyncDiskWriter` (8-file folders), `4 ms` cached flush, tail-only reader, pruning, and `timing_report.md` telemetry.
 - `tests/test_wms_autofit.py` — Pure-NumPy HITRAN Voigt autofitting, real `calibration/Del_nu.csv` loading, and JSON/PNG export.
 - `tests/test_lockin_harmonics_gui.py` & `tests/test_lockin_only_capture.py` — Legacy script regression coverage.

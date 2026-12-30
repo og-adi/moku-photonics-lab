@@ -63,6 +63,7 @@ moku-photonics-lab/
 │   ├── test_session_and_modes.py     # Warm session reuse, single vs. dual modes & error release
 │   ├── test_storage_and_timing.py    # Async writer (8-file folders w/ auto WMS), tail-only reader, pruning & timing telemetry
 │   ├── test_auto_freq_detect.py      # Unaliased carrier/ramp auto-detection, mid-run shift tracking & timebase restore
+│   ├── test_dual_drift_watcher.py    # Passive dual drift watcher, cycle-10 safety check & no-op recal skip
 │   ├── test_wms_autofit.py           # Pure-NumPy HITRAN Voigt autofit, Del_nu.csv loading & JSON/plot export
 │   ├── test_active_guis.py           # End-to-end integration tests for active GUIs
 │   ├── test_lockin_harmonics_gui.py  # Legacy harmonics GUI tests
@@ -125,59 +126,20 @@ Compares `AdaptiveEMATraceAverage` (`α=0.25` steady, `α=0.85` on `z > 4σ` jum
 
 ---
 
-## Single vs. Dual Mode Comparison (Dec 23, 2026)
+## Speed at a Glance
 
-| Metric | `single` (Default, `185258`) | `single` Opt (`190625`) | `dual` 2-Slot MIM (`185745`) |
-| --- | ---: | ---: | ---: |
-| **Completed cycles** | `233` | `304` *(live snapshot)* | `639` |
-| **Mean cycle time** | `1.162 s` | `1.178 s` | **`0.725 s` (1.60× faster)** |
-| **Median cycle time (p50)** | `1.160 s` | `1.176 s` | **`0.744 s` (−416 ms/cyc)** |
-| **Throughput** | `0.86 cyc/s` | `0.85 cyc/s` | **`1.38 cyc/s`** |
-| **LO switch + settle discard** | `~407 ms / cycle` | `~434 ms / cycle` | **`0 ms` (eliminated)** |
-| **Cold startup to first frame** | `13.31 s` | **`9.25 s` (−30.5%)** | `30.48 s` *(~`14.8 s` warm BS)* |
-| **Warm restart (GUI Stop → Start)** | — | **`< 0.5 s`** | **`< 0.5 s`** |
-| **Hardware trigger** | `Input1` near-peak `Normal` | `Input1` near-peak `Normal` | `Auto` on `MainOutput`* |
-| **Phase alignment** | Live `Input1` trough + ref lock | Live `Input1` trough + ref lock | Per-harmonic FFT xcorr lock |
-| **Input 1 trace** | Live every frame | Live every frame | Static calibration reference |
+See the visual chart above ([assets/single_vs_dual_timing.png](assets/single_vs_dual_timing.png)). Every live run writes its own detailed per-stage breakdown to `work results\lockin_only\timing_report.md`.
 
-*\*Moku:Go 2-slot MIM exposes only **1 monitor channel (`ProbeA`) per slot** and shares a single non-thread-safe HTTP connection. In `dual` mode, `ProbeA` is switched to `MainOutput` after `Input1` calibration, so keeping `trigger(mode="Auto")` prevents a 60 s timeout while FFT circular cross-correlation keeps `1f` and `2f` phase-aligned.*
-
-- **Pick `single`** when you need exact hardware `Input1` peak triggering and a live `Input1` trace every frame.
-- **Pick `dual`** when you want maximum throughput (**~1.6× faster**; breaks even after ~48 cycles even when switching from standalone to MIM).
-
-### Data Processing & Total Timing Report Table
-
-Combines real measured acquisition timings (**Dec 23, 2026** live Moku:Go runs), GUI blitting (**Dec 23**), and real `1,024-pt` WMS-1f Voigt processing benchmarks (**Dec 29**, cached calibration + warm-start + thread-safe `FigureCanvasAgg`):
-
-| Pipeline Stage | `single` Mode | `dual` 2-Slot MIM Mode | Execution Thread / Notes |
+| What You Care About | `single` Mode | `dual` Mode (Recommended) | Plain-English Takeaway |
 | --- | ---: | ---: | --- |
-| **Cold startup to first frame** | `9.25 s` *(opt)* | `30.48 s` *(~`14.8 s` warm BS)* | Main worker (`no_check_version=True`, 2 cal frames) |
-| **Warm restart (Stop → Start)** | `< 0.5 s` | `< 0.5 s` | Reuses live `MokuSessionHolder` |
-| **Steady-state acquisition / cycle** | `1.162 s` *(p50 `1.160 s`)* | **`0.725 s`** *(p50 `0.744 s`)* | `0.86 cyc/s` (`single`) vs `1.38 cyc/s` (`dual`) |
-| **GUI blit transition** | `13.29 ms / frame` | `13.29 ms / frame` | Main Tk thread (down from `160.26 ms` full redraw) |
-| **WMS-1f Voigt fit — Frame 1 (cold)** | `715.2 ms` *(total w/ PNG `1,744.0 ms`)* | `715.2 ms` *(total w/ PNG `1,744.0 ms`)* | Background `_AsyncDiskWriter` (loads calibration + 3-start) |
-| **WMS-1f Voigt fit — Steady-state** | **`115.1–119.6 ms`** | **`115.1–119.6 ms`** | Cached tables + warm-start Nelder–Mead |
-| **WMS JSON + `FigureCanvasAgg` PNG** | `112.7–142.5 ms` | `112.7–142.5 ms` | Thread-safe offscreen PNG (down from `1,288.9 ms` `pyplot`) |
-| **Total WMS processing (steady-state)** | **`289.2–309.0 ms / frame`** | **`289.2–309.0 ms / frame`** | Fit + `wms_fit.json` + `wms_fit_plot.png` |
-| **Overlapped effective cycle time\*** | **`~1.162 s`** *(acq-bound)* | **`~0.725 s`** *(acq-bound)* | Background processing (`~289 ms`) < acquisition (`725–1,162 ms`) |
-| **Sequential total (Acq + WMS, no overlap)\*** | `~1.451–1.471 s` | `~1.014–1.034 s` | Estimated serial sum (e.g. offline post-processing) |
+| **Time per `1f + 2f` cycle** | `1.16 s` | **`0.55–0.73 s`** | `dual` is **`1.6–2.1×` faster** (no LO switching) |
+| **Background processing / frame** | `~0.53 s` | **`~0.53 s`** | `38 ms` disk (8 files) + `494 ms` WMS fit & PNG — **hidden behind acquisition** |
+| **100-frame rolling CSV flush** | `4.2 ms` | **`4.2 ms`** | Down from `559 ms` (**`133×` faster**, cached every 50 cycles) |
+| **Live GUI plot update** | `13 ms` | **`13 ms`** | Smooth `60 fps` blitted glide (down from `160 ms`) |
+| **Startup / Stop → Start** | `9.3 s` / **`< 0.5 s`** | `~12–15 s` / **`< 0.5 s`** | Warm session stays alive until you click **Disconnect** |
+| **Input 1 & Trigger** | Live every frame (`Normal` peak lock) | Cal ref (`Auto` peak lock + xcorr) | Pick `single` for live `Input 1`; `dual` for speed |
 
-*\*Derived from combining the Dec 23 live Moku:Go acquisition logs and the Dec 29 local `1,024-pt` WMS benchmark. Every run automatically writes its own live measured tables to `timing_report.md`, `timing_summary.json`, and `timing_summary.csv` inside `work results\lockin_only\`.*
-
-#### Latest Live End-to-End `dual` Run (`20261230_181955_078663`, Dec 30, 2026 — 35 cycles)
-
-Measured with `AUTO_DUAL_RAMP_CHECK_CYCLES = 10`, cached-chunk window flush (`every 50`), passive drift watcher, no-op recalibration skip, and auto WMS-1f processing active:
-
-| Metric | Mean | Median (p50) | Total |
-| --- | ---: | ---: | ---: |
-| **Acquisition Cycle (`1f + 2f`)** | **`552.05 ms`** (`1f: 319.6 ms`, `2f: 231.3 ms`) | `578.27 ms` | `19.87 s` |
-| **Disk Write / Frame (all CSVs + Meta)** | **`37.80 ms`** | `32.79 ms` | `1.32 s` |
-| **Rolling 100-Frame CSV Flush** | **`4.19 ms`** *(down from `559.17 ms`)* | `4.19 ms` | `0.008 s` |
-| **WMS-1f Processing (Fit + JSON + PNG)** | `493.92 ms` *(steady: `478.44 ms`)* | `461.98 ms` | `17.29 s` |
-| **Total Processing (Disk + WMS)** | **`531.73 ms`** *(overlapped behind acq)* | `504.33 ms` | `18.61 s` |
-| **`auto_freq_detect` (every 10 cycles)** | `1,557.74 ms` *(down from `1,791.50 ms`)* | `1,664.99 ms` | `7.79 s` (`5` calls) |
-| **`trigger_calibration_acquisition`** | `91.66 ms` *(no-op recal skipped)* | `91.66 ms` | `0.183 s` (`2` calls) |
-| **Total Wall-Clock Run Time** | — | — | **`42.95 s`** (`0.815 cyc/s` incl. cold start) |
+*(Measured on Moku:Go across Dec 23–30, 2026. Latest live `dual` run `20261230_181955_078663`: 35 cycles in `42.95 s`, `0.815 cyc/s` incl. cold start and 10-cycle safety checks.)*
 
 ---
 
@@ -241,6 +203,7 @@ Or test **any individual capability** in isolation (no Moku hardware required):
 | **Sessions & Modes** | `pytest tests/test_session_and_modes.py -v` | `MokuSessionHolder` warm reuse & error release, `single` ping-pong LO + `wait_reacquire=True`, `dual` MIM `Auto` trigger + zero LO switches |
 | **Storage & Timing** | `pytest tests/test_storage_and_timing.py -v` | Tail-only raw CSV reader & sorting, hydration, folder pruning, `_AsyncDiskWriter` (all 8 per-frame files incl. `wms_fit.json` & `wms_fit_plot.png`), `TimingLog`, JSON/CSV reports |
 | **Auto Frequency Detection** | `pytest tests/test_auto_freq_detect.py -v` | Unaliased carrier (`250 Hz–500 kHz`) & ramp (`0.5–250 Hz`) detection, mid-run shift tracking, `try...finally` timebase restore |
+| **Dual Drift Watcher** | `pytest tests/test_dual_drift_watcher.py -v` | Passive `xcorr`/collapse drift trigger, cycle-10 fast safety check & no-op recalibration skip |
 | **WMS-1f Voigt Autofitting** | `pytest tests/test_wms_autofit.py -v` | Real `HITRAN`/`Psi_1`/`Del_nu.csv`/`Resonator` loading, quadrature accuracy, synthetic ground-truth recovery, folder JSON/PNG output |
 | **Active GUI Integration** | `pytest tests/test_active_guis.py -v` | End-to-end runs of `final_gui_and_acquisition_avg.py` and `unavg.py`, 8-file folder checks, cached payload & label formatting |
 | **Legacy Compatibility** | `pytest tests/test_lockin_harmonics_gui.py tests/test_lockin_only_capture.py -v` | Historical script regression coverage |
@@ -351,4 +314,4 @@ See [USER_GUIDE.md](USER_GUIDE.md#6-understanding-the-output-files--csv-schemas)
 - **Dec 22, 2026:** Repo reorganization (`legacy/`, `tests/`), `requirements.txt`, `pyproject.toml`, `USER_GUIDE.md`, and initial Mermaid flowcharts.
 - **Dec 23, 2026:** Async disk writer, ping-pong LO switching, Adaptive EMA, 2-slot MIM `dual` mode, FFT trough/phase alignment, warm session reuse, blitted animations, **Photonics Lab · Photodetector** rebrand & icon, real benchmark charts, and modular capability tests.
 - **Dec 29, 2026:** Automatic unaliased carrier/ramp detection with dynamic timebase scaling & mid-run tracking, `dual`-mode near-peak `MainOutput` `Auto` trigger lock, live `RAMP`/`1f`/`2f`/`LPF`/`SPAN`/`TRIG` badges, fast disconnect & link-drop handling, merged pure-NumPy **HITRAN WMS-1f Voigt autofitting** (`wms_autofit.py` + `Fit 1f` GUI popup) with all 4 calibration files including `Del_nu.csv`, and **self-contained 8-file per-frame folders** (`1f_raw.csv`, `2f_raw.csv`, `frame_meta.json`, auto `wms_fit.json`, auto `wms_fit_plot.png`).
-- **Dec 30, 2026:** Updated default WMS cell constants (`18.5 cm`, `23 °C`), added automatic end-to-end **data-processing & total timing reports** (`timing_report.md`, expanded `timing_summary.json` / `timing_summary.csv`, two-line live GUI HUD, console summary table), and streamlined `README.md` for faster onboarding. Verified with **`78 passed`**.
+- **Dec 30, 2026:** Updated default WMS cell constants (`18.5 cm`, `23 °C`), added automatic **data-processing & total timing reports** (`timing_report.md`, expanded JSON/CSV, two-line live GUI HUD), added **`4.2 ms` cached-chunk rolling CSV flush** (every `50` cycles), **`0 ms` passive `dual` drift watcher**, no-op recalibration skip, fast 10-cycle check (`skip_fine_if_unchanged`), refreshed flowchart & timing visuals, and simplified `README.md`. Verified with **`80 passed`**.
