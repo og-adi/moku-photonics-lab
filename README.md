@@ -219,6 +219,7 @@ Built directly from pure **NumPy + Python stdlib** (no `scipy`, `pandas`, or `op
   # Fit standalone CSV traces
   python wms_autofit.py --r1f R1f.csv --r2f R2f.csv --pd PD_output.csv
   ```
+- **Default cell constants (`wms_autofit.py`):** `DEFAULT_PATH_LENGTH_CM = 18.5` (`18.5 cm`), `DEFAULT_TEMPERATURE_C = 23` (`23 °C`), `DEFAULT_FSR_HZ = 0.4095e9` (`0.4095 GHz`). Override on the CLI via `--path-length-cm` and `--temperature-c`.
 - **Calibration assets (`calibration/`):** `HITRAN_isolated_hotline_watervapour.xlsx` (15 H₂O lines near `7185.6 cm⁻¹`), `Psi_1.xlsx` (IM–FM phase shift), `Del_nu.csv` (FM modulation amplitude, `50–250 mV` → `6.0–9.0 GHz`), and `Resonator.xlsx` (Fabry–Pérot etalon trace, `FSR = 0.4095 GHz`).
 - **Fallback safety:** `fit_acquisition_folder()` automatically uses `1f_averaged.csv`/`2f_averaged.csv` when available and falls back to `1f_raw.csv`/`2f_raw.csv` otherwise.
 

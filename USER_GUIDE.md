@@ -168,7 +168,7 @@ All active runs save into `work results\lockin_only\` (you can override the pare
 
 ### `wms_fit.json` and `wms_fit_plot.png` *(avg GUI, auto-generated in every timestamp folder)*
 - Automatically fitted on the background writer thread (`~289 ms/frame` steady-state via calibration caching, warm-start optimization, and thread-safe `FigureCanvasAgg` rendering) before folder pruning. Disable with `--no-auto-wms-fit` if desired.
-- `wms_fit.json` holds `pressure_atm`, `pressure_bar`, `mole_percent`, `r_squared`, `rmse`, `sse`, `elapsed_s`, `n_points`, calibration sources (`Del_nu.csv`, `Psi_1.xlsx`, `Resonator.xlsx`), and any warnings (or `{"status": "failed", "error": ...}` if an unexpected error occurs).
+- `wms_fit.json` holds `pressure_atm`, `pressure_bar`, `mole_percent`, `r_squared`, `rmse`, `sse`, `elapsed_s`, `n_points`, calibration sources (`Del_nu.csv`, `Psi_1.xlsx`, `Resonator.xlsx`), and any warnings (or `{"status": "failed", "error": ...}` if an unexpected error occurs). Defaults use `DEFAULT_PATH_LENGTH_CM = 18.5` cm and `DEFAULT_TEMPERATURE_C = 23` °C (override via `--path-length-cm` / `--temperature-c` in `wms_autofit.py`).
 - `wms_fit_plot.png` shows the dark-themed normalized `R1f` Voigt fit and residual curve.
 
 ### `1f_averaged.csv` and `2f_averaged.csv`
