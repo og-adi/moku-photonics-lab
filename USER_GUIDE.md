@@ -184,8 +184,10 @@ All active runs save into `work results\lockin_only\` (you can override the pare
 ### `task_timing.csv`
 Records every timed operation (`connect_lockin`, `configure_*`, `trigger_calibration_acquisition`, `change_local_oscillator`, `discard_lo_settling_frame`, `raw_frame_acquisition`, `save_averaged_frame`, `save_unaveraged_window_csv`, `save_input_frame`, `release_lockin_ownership`, `task_total`) with `task_id`, `elapsed_seconds`, `stage`, `duration_seconds`, `harmonic`, `frame_id`, `status`, and `details`.
 
-### `timing_summary.csv` & `timing_summary.json`
-Task-level summary written at the end of every run (completed or failed) with `task_id`, `status`, `completed_cycles`, `kept_timestamp_folders`, `avg_input_acq_s`, `avg_1f_acq_s`, `avg_2f_acq_s`, `latest_harmonic`, `latest_frame_acq_s`, `total_elapsed_s`, and `details`.
+### `timing_report.md`, `timing_summary.csv` & `timing_summary.json`
+Task-level timing reports automatically written at the end of every run (completed or failed) and printed concisely to the console:
+- `timing_report.md` — ready-to-read Markdown tables covering **Acquisition** (`IN`, `1f`, `2f`, cycle), **Disk Write per Frame** (CSVs + `frame_meta.json`), **WMS-1f Processing** (`mean`, `median`, `min`, `max`, steady-state excl. frame 1, total), **Total Data Processing**, **Sequential Cycle+Processing Total**, **Total Run Wall-Clock Time**, **Effective Throughput**, and a full **Per-Stage Breakdown** table.
+- `timing_summary.csv` & `timing_summary.json` — machine-readable summary including `avg_disk_write_s`, `avg_wms_fit_s`, `steady_wms_fit_s`, `avg_total_processing_s`, `avg_cycle_acq_s`, `avg_total_cycle_with_processing_s`, `wms_fit_count`, `effective_throughput_cyc_s`, `processing_summary`, and `stage_stats`.
 
 ---
 

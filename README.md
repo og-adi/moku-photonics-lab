@@ -1,8 +1,26 @@
 # <img src="assets/photodetector_icon.png" width="34" align="absmiddle" alt="Photodetector Icon"/> Moku:Go Photonics Lab, IITGN
 
-Real-time **Moku:Go Lock-In Amplifier (`1f` / `2f`)** photodetector acquisition, visualization, and **calibration-free HITRAN H₂O WMS-1f Voigt autofitting** suite for **Moku:Go Photonics Lab, IITGN**. It reads an **external waveform generator on Input 1**, **automatically detects the carrier (`250 Hz–500 kHz`) and ramp (`0.5–250 Hz`) frequencies**, demodulates **Polar `R`** at **1f** and **2f** in either **peak-triggered `single` mode** or **fast 2-slot Multi-Instrument `dual` mode** (near-peak `MainOutput` `Auto` trigger lock), aligns traces via raw trough rolling + FFT circular cross-correlation, filters noise with **Adaptive EMA**, animates traces smoothly at **~13 ms/frame** via Matplotlib blitting, saves **self-contained 8-file per-frame folders** (`input.csv`, `1f_averaged.csv`, `2f_averaged.csv`, `1f_raw.csv`, `2f_raw.csv`, `frame_meta.json`, `wms_fit.json`, `wms_fit_plot.png`) automatically on every captured frame, and lets you inspect fits interactively via **`Fit 1f`** or CLI.
+Real-time **Moku:Go Lock-In Amplifier (`1f` / `2f`)** acquisition, visualization, and **calibration-free HITRAN H₂O WMS-1f Voigt autofitting** suite for **Moku:Go Photonics Lab, IITGN**.
 
-> **New to this project?** Start with [Quick Start](#quick-start-windows) below, then follow the complete step-by-step [USER_GUIDE.md](USER_GUIDE.md).
+> **New here?** Read the 30-second overview right below, follow [Quick Start](#quick-start-windows) to launch in 2 minutes, and see [USER_GUIDE.md](USER_GUIDE.md) for the full operator manual.
+
+---
+
+## How It Works (30-Second Overview)
+
+1. **Auto-Detect & Acquire:** Plug an external waveform generator (ramp + sine modulation) into **Moku:Go Input 1**. The GUI automatically detects both the modulation frequency (`250 Hz–500 kHz`) and ramp frequency (`0.5–250 Hz`), scales the timebase and low-pass filter, locks the trigger near the peak, and captures `1f` and `2f` Lock-In traces (`single` or `1.6×` faster 2-slot `dual` mode).
+2. **Smooth & Align:** Each frame is trough-aligned, phase-locked via FFT cross-correlation, smoothed with **Adaptive EMA** (quiets noise without lagging behind sudden jumps), and animated smoothly on screen at `~13 ms/frame`.
+3. **Auto-Process & Save Everything:** On a background thread (`~289 ms/frame` steady-state, so live acquisition never slows down), every captured timestamp folder saves **all 8 files**: raw traces, averaged traces, frame metadata, and the fitted H₂O **pressure + mole fraction** (`wms_fit.json` + `wms_fit_plot.png`). At the end of every run, a complete **Timing Report** (`timing_report.md`, `timing_summary.json`, `timing_summary.csv`) is generated automatically.
+
+### Which Mode Should I Use?
+
+| Goal | Command |
+| --- | --- |
+| **Best accuracy & live Input 1 trace** *(default)* | `python final_gui_and_acquisition_avg.py` |
+| **Fastest throughput** (`1.60×` faster, 2-slot MIM) | `python final_gui_and_acquisition_avg.py --mode dual` |
+| **Capture only** (skip automatic WMS fitting) | `python final_gui_and_acquisition_avg.py --no-auto-wms-fit` |
+| **Lightweight raw-only GUI** (no averaging/fitting) | `python unavg.py --ip-address <MOKU_IP>` |
+| **Fit an already-saved folder offline** | `python wms_autofit.py --folder "work results\lockin_only\<timestamp>"` |
 
 ---
 
@@ -126,6 +144,25 @@ Compares `AdaptiveEMATraceAverage` (`α=0.25` steady, `α=0.85` on `z > 4σ` jum
 
 - **Pick `single`** when you need exact hardware `Input1` peak triggering and a live `Input1` trace every frame.
 - **Pick `dual`** when you want maximum throughput (**~1.6× faster**; breaks even after ~48 cycles even when switching from standalone to MIM).
+
+### Data Processing & Total Timing Report Table
+
+Combines real measured acquisition timings (**Dec 23, 2026** live Moku:Go runs), GUI blitting (**Dec 23**), and real `1,024-pt` WMS-1f Voigt processing benchmarks (**Dec 29**, cached calibration + warm-start + thread-safe `FigureCanvasAgg`):
+
+| Pipeline Stage | `single` Mode | `dual` 2-Slot MIM Mode | Execution Thread / Notes |
+| --- | ---: | ---: | --- |
+| **Cold startup to first frame** | `9.25 s` *(opt)* | `30.48 s` *(~`14.8 s` warm BS)* | Main worker (`no_check_version=True`, 2 cal frames) |
+| **Warm restart (Stop → Start)** | `< 0.5 s` | `< 0.5 s` | Reuses live `MokuSessionHolder` |
+| **Steady-state acquisition / cycle** | `1.162 s` *(p50 `1.160 s`)* | **`0.725 s`** *(p50 `0.744 s`)* | `0.86 cyc/s` (`single`) vs `1.38 cyc/s` (`dual`) |
+| **GUI blit transition** | `13.29 ms / frame` | `13.29 ms / frame` | Main Tk thread (down from `160.26 ms` full redraw) |
+| **WMS-1f Voigt fit — Frame 1 (cold)** | `715.2 ms` *(total w/ PNG `1,744.0 ms`)* | `715.2 ms` *(total w/ PNG `1,744.0 ms`)* | Background `_AsyncDiskWriter` (loads calibration + 3-start) |
+| **WMS-1f Voigt fit — Steady-state** | **`115.1–119.6 ms`** | **`115.1–119.6 ms`** | Cached tables + warm-start Nelder–Mead |
+| **WMS JSON + `FigureCanvasAgg` PNG** | `112.7–142.5 ms` | `112.7–142.5 ms` | Thread-safe offscreen PNG (down from `1,288.9 ms` `pyplot`) |
+| **Total WMS processing (steady-state)** | **`289.2–309.0 ms / frame`** | **`289.2–309.0 ms / frame`** | Fit + `wms_fit.json` + `wms_fit_plot.png` |
+| **Overlapped effective cycle time\*** | **`~1.162 s`** *(acq-bound)* | **`~0.725 s`** *(acq-bound)* | Background processing (`~289 ms`) < acquisition (`725–1,162 ms`) |
+| **Sequential total (Acq + WMS, no overlap)\*** | `~1.451–1.471 s` | `~1.014–1.034 s` | Estimated serial sum (e.g. offline post-processing) |
+
+*\*Derived from combining the Dec 23 live Moku:Go acquisition logs and the Dec 29 local `1,024-pt` WMS benchmark (disk CSV writes add negligible time relative to acquisition). Every run automatically writes its own live measured tables to `timing_report.md`, `timing_summary.json`, and `timing_summary.csv` inside `work results\lockin_only\`.*
 
 ---
 
@@ -260,11 +297,21 @@ work results\lockin_only\
 │   ├── 1f_100_frames.csv
 │   └── 2f_100_frames.csv
 ├── task_timing.csv           # Per-stage timing events for every run
-├── timing_summary.csv        # Appended per-task summary table
-└── timing_summary.json       # Latest task summary snapshot
+├── timing_report.md          # Auto-generated Markdown table (Acq, Disk, WMS Processing & Total Time)
+├── timing_summary.csv        # Appended per-task summary table (incl. processing & total cycle metrics)
+└── timing_summary.json       # Latest task summary snapshot (incl. processing_summary & stage_stats)
 ```
 
-See [USER_GUIDE.md](USER_GUIDE.md#csv-output-schemas) for full CSV schemas.
+See [USER_GUIDE.md](USER_GUIDE.md#6-understanding-the-output-files--csv-schemas) for full CSV schemas.
+
+| File in Timestamp Folder | What It Contains |
+| --- | --- |
+| `input.csv` | Raw `Input 1` photodetector trace (live in `single`, calibration reference in `dual`) |
+| `1f_averaged.csv` / `2f_averaged.csv` | Adaptive EMA-filtered harmonic traces |
+| `1f_raw.csv` / `2f_raw.csv` | Unaveraged single-frame harmonic traces for that exact cycle |
+| `frame_meta.json` | Frequencies, ramp, LPF, span, EMA jump state, trigger note, and peak mV / time |
+| `wms_fit.json` | Auto-fitted pressure (`atm` / `bar`), H₂O %, `R²`, `RMSE`, calibration sources & warnings |
+| `wms_fit_plot.png` | Dark-themed normalized `R1f` Voigt model fit & residual plot |
 
 ---
 
@@ -288,4 +335,5 @@ See [USER_GUIDE.md](USER_GUIDE.md#csv-output-schemas) for full CSV schemas.
 - **Dec 18, 2026:** Consolidated dark-themed external-Input-1 GUIs (`final_gui_and_acquisition_avg.py`, `unavg.py`), mV plots, zoom/pan, and ramp/LPF sweeps.
 - **Dec 22, 2026:** Repo reorganization (`legacy/`, `tests/`), `requirements.txt`, `pyproject.toml`, `USER_GUIDE.md`, and initial Mermaid flowcharts.
 - **Dec 23, 2026:** Async disk writer, ping-pong LO switching, Adaptive EMA, 2-slot MIM `dual` mode, FFT trough/phase alignment, warm session reuse, blitted animations, **Photonics Lab · Photodetector** rebrand & icon, real benchmark charts, and modular capability tests.
-- **Dec 29, 2026:** Automatic unaliased carrier/ramp detection with dynamic timebase scaling & mid-run tracking, `dual`-mode near-peak `MainOutput` `Auto` trigger lock, live `RAMP`/`1f`/`2f`/`LPF`/`SPAN`/`TRIG` badges, fast disconnect & link-drop handling, merged pure-NumPy **HITRAN WMS-1f Voigt autofitting** (`wms_autofit.py` + `Fit 1f` GUI popup) with all 4 calibration files including `Del_nu.csv`, and **self-contained 6-file per-frame folders** (`1f_raw.csv`, `2f_raw.csv`, `frame_meta.json`). Verified with **`78 passed`**.
+- **Dec 29, 2026:** Automatic unaliased carrier/ramp detection with dynamic timebase scaling & mid-run tracking, `dual`-mode near-peak `MainOutput` `Auto` trigger lock, live `RAMP`/`1f`/`2f`/`LPF`/`SPAN`/`TRIG` badges, fast disconnect & link-drop handling, merged pure-NumPy **HITRAN WMS-1f Voigt autofitting** (`wms_autofit.py` + `Fit 1f` GUI popup) with all 4 calibration files including `Del_nu.csv`, and **self-contained 8-file per-frame folders** (`1f_raw.csv`, `2f_raw.csv`, `frame_meta.json`, auto `wms_fit.json`, auto `wms_fit_plot.png`).
+- **Dec 30, 2026:** Updated default WMS cell constants (`18.5 cm`, `23 °C`), added automatic end-to-end **data-processing & total timing reports** (`timing_report.md`, expanded `timing_summary.json` / `timing_summary.csv`, two-line live GUI HUD, console summary table), and streamlined `README.md` for faster onboarding. Verified with **`78 passed`**.

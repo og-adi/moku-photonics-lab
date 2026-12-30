@@ -111,7 +111,19 @@ SUMMARY_FIELDS = [
     "task_id", "status", "completed_cycles", "kept_timestamp_folders",
     "avg_input_acq_s", "avg_1f_acq_s", "avg_2f_acq_s",
     "latest_harmonic", "latest_frame_acq_s", "total_elapsed_s", "details",
+    "avg_disk_write_s", "avg_wms_fit_s", "steady_wms_fit_s",
+    "avg_total_processing_s", "avg_cycle_acq_s", "avg_total_cycle_with_processing_s",
+    "wms_fit_count", "effective_throughput_cyc_s",
 ]
+DISK_WRITE_STAGES = (
+    "create_timestamp_folder",
+    "save_averaged_frame",
+    "save_raw_frame",
+    "save_input_frame",
+    "save_frame_meta",
+    "save_unaveraged_window_csv",
+)
+PROCESSING_STAGES = DISK_WRITE_STAGES + ("save_wms_fit",)
 T = TypeVar("T")
 
 
@@ -163,10 +175,15 @@ def _format_avg_timing_label(snap: Dict[str, Any]) -> str:
         return f"{val * 1000:.1f} ms" if val is not None else "--"
 
     latest_h = snap.get("latest_harmonic") or "--"
-    return (
-        f"Avg Acq — IN: {_ms('avg_input_s')}  |  1f: {_ms('avg_1f_s')}  |  "
+    line1 = (
+        f"Acq — IN: {_ms('avg_input_s')}  |  1f: {_ms('avg_1f_s')}  |  "
         f"2f: {_ms('avg_2f_s')}  |  Latest ({latest_h}): {_ms('latest_frame_s')}"
     )
+    line2 = (
+        f"Proc — Disk: {_ms('avg_disk_write_s')}  |  WMS: {_ms('avg_wms_fit_s')}  |  "
+        f"Total Proc: {_ms('avg_total_processing_s')}  |  Cycle+Proc: {_ms('avg_total_cycle_s')}"
+    )
+    return f"{line1}\n{line2}"
 
 
 def _format_freq_label(freq_hz: float) -> str:
@@ -763,6 +780,11 @@ class AcquisitionTimingTracker:
             self._sums = {"input": 0.0, "1f": 0.0, "2f": 0.0}
             self._counts = {"input": 0, "1f": 0, "2f": 0}
             self._latest: Dict[str, Optional[float]] = {"input": None, "1f": None, "2f": None}
+            self._proc_sums = {"disk_write": 0.0, "wms_fit": 0.0, "processing_total": 0.0}
+            self._proc_counts = {"disk_write": 0, "wms_fit": 0, "processing_total": 0}
+            self._proc_latest: Dict[str, Optional[float]] = {
+                "disk_write": None, "wms_fit": None, "processing_total": None,
+            }
             self._latest_h = ""
             self._latest_cycle = 0
             self._latest_frame_s: Optional[float] = None
@@ -780,18 +802,45 @@ class AcquisitionTimingTracker:
                 self._latest_cycle = cycle_id
                 self._latest_frame_s = duration_seconds
 
+    def record_processing(self, kind: str, duration_seconds: float) -> None:
+        with self._lock:
+            if kind in self._proc_sums:
+                self._proc_sums[kind] += duration_seconds
+                self._proc_counts[kind] += 1
+                self._proc_latest[kind] = duration_seconds
+
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
+            avg_1f = (self._sums["1f"] / self._counts["1f"]) if self._counts["1f"] else None
+            avg_2f = (self._sums["2f"] / self._counts["2f"]) if self._counts["2f"] else None
+            avg_disk = (self._proc_sums["disk_write"] / self._proc_counts["disk_write"]) if self._proc_counts["disk_write"] else None
+            avg_wms = (self._proc_sums["wms_fit"] / self._proc_counts["wms_fit"]) if self._proc_counts["wms_fit"] else None
+            avg_proc = (
+                self._proc_sums["processing_total"] / self._proc_counts["processing_total"]
+            ) if self._proc_counts["processing_total"] else None
+            avg_cycle_acq = (avg_1f + avg_2f) if (avg_1f is not None and avg_2f is not None) else None
+            avg_total_cycle = (
+                avg_cycle_acq + avg_proc
+                if (avg_cycle_acq is not None and avg_proc is not None)
+                else (avg_cycle_acq if avg_cycle_acq is not None else avg_proc)
+            )
             return {
                 "avg_input_s": (self._sums["input"] / self._counts["input"]) if self._counts["input"] else None,
-                "avg_1f_s": (self._sums["1f"] / self._counts["1f"]) if self._counts["1f"] else None,
-                "avg_2f_s": (self._sums["2f"] / self._counts["2f"]) if self._counts["2f"] else None,
+                "avg_1f_s": avg_1f,
+                "avg_2f_s": avg_2f,
                 "latest_input_s": self._latest["input"],
                 "latest_1f_s": self._latest["1f"],
                 "latest_2f_s": self._latest["2f"],
                 "latest_harmonic": self._latest_h,
                 "latest_cycle": self._latest_cycle,
                 "latest_frame_s": self._latest_frame_s,
+                "avg_disk_write_s": avg_disk,
+                "avg_wms_fit_s": avg_wms,
+                "avg_total_processing_s": avg_proc,
+                "latest_disk_write_s": self._proc_latest["disk_write"],
+                "latest_wms_fit_s": self._proc_latest["wms_fit"],
+                "latest_total_processing_s": self._proc_latest["processing_total"],
+                "avg_total_cycle_s": avg_total_cycle,
             }
 
 
@@ -846,12 +895,158 @@ class TimingLog:
         return total_s
 
 
+def _summarize_task_timings(timing_csv_path: Path, task_id: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    """Aggregate real per-stage and per-frame processing timing stats for `task_id`."""
+    stage_vals: Dict[str, List[float]] = {}
+    disk_by_frame: Dict[int, float] = {}
+    proc_by_frame: Dict[int, float] = {}
+
+    if timing_csv_path.exists():
+        with timing_csv_path.open("r", newline="", encoding="utf-8") as cf:
+            for row in csv.DictReader(cf):
+                if row.get("task_id") != task_id:
+                    continue
+                stage = row.get("stage", "")
+                if not stage:
+                    continue
+                try:
+                    dur = float(row.get("duration_seconds", "0"))
+                except ValueError:
+                    continue
+                stage_vals.setdefault(stage, []).append(dur)
+                try:
+                    fid = int(row.get("frame_id", "0") or 0)
+                except ValueError:
+                    fid = 0
+                if fid > 0:
+                    if stage in DISK_WRITE_STAGES:
+                        disk_by_frame[fid] = disk_by_frame.get(fid, 0.0) + dur
+                    if stage in PROCESSING_STAGES:
+                        proc_by_frame[fid] = proc_by_frame.get(fid, 0.0) + dur
+
+    def _stats(vals: List[float]) -> Dict[str, Any]:
+        arr = np.asarray(vals, dtype=float)
+        return {
+            "count": int(len(arr)),
+            "mean_s": float(np.mean(arr)),
+            "median_s": float(np.median(arr)),
+            "min_s": float(np.min(arr)),
+            "max_s": float(np.max(arr)),
+            "total_s": float(np.sum(arr)),
+        }
+
+    stage_stats = {s: _stats(vs) for s, vs in sorted(stage_vals.items()) if vs}
+    wms_vals = stage_vals.get("save_wms_fit", [])
+    disk_vals = list(disk_by_frame.values())
+    proc_vals = list(proc_by_frame.values())
+
+    processing_summary: Dict[str, Any] = {
+        "disk_write_frames": len(disk_vals),
+        "avg_disk_write_s": float(np.mean(disk_vals)) if disk_vals else None,
+        "median_disk_write_s": float(np.median(disk_vals)) if disk_vals else None,
+        "total_disk_write_s": float(np.sum(disk_vals)) if disk_vals else 0.0,
+        "wms_fit_count": len(wms_vals),
+        "avg_wms_fit_s": float(np.mean(wms_vals)) if wms_vals else None,
+        "median_wms_fit_s": float(np.median(wms_vals)) if wms_vals else None,
+        "min_wms_fit_s": float(np.min(wms_vals)) if wms_vals else None,
+        "max_wms_fit_s": float(np.max(wms_vals)) if wms_vals else None,
+        "steady_wms_fit_s": float(np.mean(wms_vals[1:])) if len(wms_vals) >= 2 else (float(wms_vals[0]) if wms_vals else None),
+        "total_wms_fit_s": float(np.sum(wms_vals)) if wms_vals else 0.0,
+        "avg_total_processing_s": float(np.mean(proc_vals)) if proc_vals else None,
+        "median_total_processing_s": float(np.median(proc_vals)) if proc_vals else None,
+        "total_processing_s": float(np.sum(proc_vals)) if proc_vals else 0.0,
+    }
+    return stage_stats, processing_summary
+
+
+def _fmt_opt_ms(val: Optional[float]) -> str:
+    return f"{val * 1000.0:.2f} ms" if val is not None else "--"
+
+
+def _fmt_opt_s(val: Optional[float]) -> str:
+    return f"{val:.3f} s" if val is not None else "--"
+
+
+def _build_timing_report_md(
+    task_id: str,
+    status: str,
+    completed_cycles: int,
+    kept_folders: int,
+    total_elapsed_s: float,
+    details: str,
+    summary_metrics: Dict[str, Any],
+    processing_summary: Dict[str, Any],
+    stage_stats: Dict[str, Dict[str, Any]],
+) -> str:
+    lines = [
+        f"# Timing Report — `{task_id}`",
+        "",
+        f"- **Status:** `{status}`  |  **Completed Cycles:** `{completed_cycles}`  |  **Kept Folders:** `{kept_folders}/{MAX_SAVED_TIMESTAMP_FOLDERS}`",
+        f"- **Details:** `{details}`",
+        "",
+        "## End-to-End Summary (Acquisition, Data Processing & Total Time)",
+        "",
+        "| Metric | Mean | Median (p50) | Min | Max | Total |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+        f"| **Input 1 Acquisition** | {_fmt_opt_ms(summary_metrics.get('avg_input_acq_s'))} | -- | -- | -- | -- |",
+        f"| **1f Frame Acquisition** | {_fmt_opt_ms(summary_metrics.get('avg_1f_acq_s'))} | -- | -- | -- | -- |",
+        f"| **2f Frame Acquisition** | {_fmt_opt_ms(summary_metrics.get('avg_2f_acq_s'))} | -- | -- | -- | -- |",
+        f"| **Acquisition Cycle (1f + 2f)** | {_fmt_opt_ms(summary_metrics.get('avg_cycle_acq_s'))} | -- | -- | -- | -- |",
+        f"| **Disk Write per Frame (CSVs + Meta)** | {_fmt_opt_ms(processing_summary.get('avg_disk_write_s'))} | {_fmt_opt_ms(processing_summary.get('median_disk_write_s'))} | -- | -- | {_fmt_opt_s(processing_summary.get('total_disk_write_s'))} |",
+        f"| **WMS-1f Processing (Fit + JSON + PNG)** | {_fmt_opt_ms(processing_summary.get('avg_wms_fit_s'))} | {_fmt_opt_ms(processing_summary.get('median_wms_fit_s'))} | {_fmt_opt_ms(processing_summary.get('min_wms_fit_s'))} | {_fmt_opt_ms(processing_summary.get('max_wms_fit_s'))} | {_fmt_opt_s(processing_summary.get('total_wms_fit_s'))} |",
+        f"| **WMS-1f Steady-State (Excl. Frame 1)** | {_fmt_opt_ms(processing_summary.get('steady_wms_fit_s'))} | -- | -- | -- | -- |",
+        f"| **Total Data Processing (Disk + WMS)** | {_fmt_opt_ms(processing_summary.get('avg_total_processing_s'))} | {_fmt_opt_ms(processing_summary.get('median_total_processing_s'))} | -- | -- | {_fmt_opt_s(processing_summary.get('total_processing_s'))} |",
+        f"| **Sequential Total (Acq + Processing / Cycle)** | {_fmt_opt_ms(summary_metrics.get('avg_total_cycle_with_processing_s'))} | -- | -- | -- | -- |",
+        f"| **Total Run Wall-Clock Time** | -- | -- | -- | -- | {_fmt_opt_s(total_elapsed_s)} |",
+        "",
+    ]
+    thr = summary_metrics.get("effective_throughput_cyc_s")
+    if thr is not None:
+        lines.append(f"- **Effective Throughput:** `{thr:.3f} cyc/s` (background thread overlaps processing with acquisition)")
+        lines.append("")
+
+    if stage_stats:
+        lines.extend([
+            "## Per-Stage Timing Breakdown",
+            "",
+            "| Stage | Count | Mean (ms) | Median (ms) | Min (ms) | Max (ms) | Total (s) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for stage, st in stage_stats.items():
+            lines.append(
+                f"| `{stage}` | {st['count']} | {st['mean_s']*1000.0:.2f} | {st['median_s']*1000.0:.2f} | "
+                f"{st['min_s']*1000.0:.2f} | {st['max_s']*1000.0:.2f} | {st['total_s']:.3f} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
 def _write_timing_reports(
     output_root: Path, task_id: str, status: str, completed_cycles: int,
-    kept_folders: int, total_elapsed_s: float, details: str,
-) -> None:
+    kept_folders: int, total_elapsed_s: float, details: str, print_summary: bool = False,
+) -> Dict[str, Any]:
     snap = LATEST_TIMING_TRACKER.snapshot()
-    payload = {
+    stage_stats, proc = _summarize_task_timings(output_root / "task_timing.csv", task_id)
+
+    avg_cycle_acq_s: Optional[float] = None
+    if "cycle_parallel_acquisition" in stage_stats:
+        avg_cycle_acq_s = stage_stats["cycle_parallel_acquisition"]["mean_s"]
+    elif snap["avg_1f_s"] is not None and snap["avg_2f_s"] is not None:
+        avg_cycle_acq_s = snap["avg_1f_s"] + snap["avg_2f_s"]
+
+    avg_disk_write_s = proc["avg_disk_write_s"] if proc["avg_disk_write_s"] is not None else snap["avg_disk_write_s"]
+    avg_wms_fit_s = proc["avg_wms_fit_s"] if proc["avg_wms_fit_s"] is not None else snap["avg_wms_fit_s"]
+    avg_total_proc_s = (
+        proc["avg_total_processing_s"] if proc["avg_total_processing_s"] is not None else snap["avg_total_processing_s"]
+    )
+    avg_total_cycle_with_proc_s = (
+        (avg_cycle_acq_s or 0.0) + (avg_total_proc_s or 0.0)
+        if (avg_cycle_acq_s is not None or avg_total_proc_s is not None)
+        else None
+    )
+    effective_throughput = (completed_cycles / total_elapsed_s) if (completed_cycles > 0 and total_elapsed_s > 0) else None
+
+    payload: Dict[str, Any] = {
         "task_id": task_id,
         "generated_at": datetime.now().astimezone().isoformat(timespec="microseconds"),
         "status": status,
@@ -861,10 +1056,20 @@ def _write_timing_reports(
         "avg_input_acq_s": snap["avg_input_s"],
         "avg_1f_acq_s": snap["avg_1f_s"],
         "avg_2f_acq_s": snap["avg_2f_s"],
+        "avg_cycle_acq_s": avg_cycle_acq_s,
         "latest_harmonic": snap["latest_harmonic"],
         "latest_frame_acq_s": snap["latest_frame_s"],
+        "avg_disk_write_s": avg_disk_write_s,
+        "avg_wms_fit_s": avg_wms_fit_s,
+        "steady_wms_fit_s": proc["steady_wms_fit_s"],
+        "avg_total_processing_s": avg_total_proc_s,
+        "avg_total_cycle_with_processing_s": avg_total_cycle_with_proc_s,
+        "wms_fit_count": proc["wms_fit_count"],
+        "effective_throughput_cyc_s": effective_throughput,
         "total_elapsed_s": total_elapsed_s,
         "details": details,
+        "processing_summary": proc,
+        "stage_stats": stage_stats,
     }
     json_path = output_root / "timing_summary.json"
     json_tmp = json_path.with_suffix(".json.tmp")
@@ -872,10 +1077,16 @@ def _write_timing_reports(
     json_tmp.replace(json_path)
 
     csv_path = output_root / "timing_summary.csv"
-    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
-    with csv_path.open("a", newline="", encoding="utf-8") as cf:
+    needs_rewrite_header = not csv_path.exists() or csv_path.stat().st_size == 0
+    if not needs_rewrite_header:
+        with csv_path.open("r", newline="", encoding="utf-8") as cf_chk:
+            existing_hdr = next(csv.reader(cf_chk), [])
+        if existing_hdr != SUMMARY_FIELDS:
+            needs_rewrite_header = True
+    mode = "w" if needs_rewrite_header else "a"
+    with csv_path.open(mode, newline="", encoding="utf-8") as cf:
         w = csv.writer(cf)
-        if write_header:
+        if needs_rewrite_header:
             w.writerow(SUMMARY_FIELDS)
         w.writerow([
             task_id, status, completed_cycles, kept_folders,
@@ -885,7 +1096,28 @@ def _write_timing_reports(
             snap["latest_harmonic"],
             "" if snap["latest_frame_s"] is None else f"{snap['latest_frame_s']:.9f}",
             f"{total_elapsed_s:.9f}", details,
+            "" if avg_disk_write_s is None else f"{avg_disk_write_s:.9f}",
+            "" if avg_wms_fit_s is None else f"{avg_wms_fit_s:.9f}",
+            "" if proc["steady_wms_fit_s"] is None else f"{proc['steady_wms_fit_s']:.9f}",
+            "" if avg_total_proc_s is None else f"{avg_total_proc_s:.9f}",
+            "" if avg_cycle_acq_s is None else f"{avg_cycle_acq_s:.9f}",
+            "" if avg_total_cycle_with_proc_s is None else f"{avg_total_cycle_with_proc_s:.9f}",
+            proc["wms_fit_count"],
+            "" if effective_throughput is None else f"{effective_throughput:.6f}",
         ])
+
+    report_md = _build_timing_report_md(
+        task_id, status, completed_cycles, kept_folders, total_elapsed_s, details,
+        payload, proc, stage_stats,
+    )
+    md_path = output_root / "timing_report.md"
+    md_tmp = md_path.with_suffix(".md.tmp")
+    md_tmp.write_text(report_md, encoding="utf-8")
+    md_tmp.replace(md_path)
+
+    if print_summary:
+        print("\n" + report_md, flush=True)
+    return payload
 
 
 def _timebase_matches(time_s: np.ndarray, expected_span_s: float, rel_tol: float = 0.15) -> bool:
@@ -1414,6 +1646,7 @@ class _AsyncDiskWriter:
             _log_err("writer", exc)
 
     def _process(self, job: Dict[str, Any]) -> None:
+        t_proc_start = time.perf_counter()
         cid, scid, dt = job["cycle_count"], job["session_cycles"], job["cycle_dt"]
         results, snaps, meta = job["cycle_results"], job["avg_snapshots"], job["avg_meta"]
         tdir = _timed(self.timing_log, "create_timestamp_folder", lambda: create_timestamp_folder(self.universal_root, dt), frame_id=cid)
@@ -1477,7 +1710,11 @@ class _AsyncDiskWriter:
             tmp.replace(p)
 
         _timed(self.timing_log, "save_frame_meta", _save_meta, harmonic="all", frame_id=cid)
+        disk_write_s = time.perf_counter() - t_proc_start
+        LATEST_TIMING_TRACKER.record_processing("disk_write", disk_write_s)
+        wms_fit_s = 0.0
         if self.auto_wms_fit:
+            t_wms0 = time.perf_counter()
             def _save_wms_processed() -> None:
                 try:
                     import wms_autofit as wms
@@ -1513,6 +1750,9 @@ class _AsyncDiskWriter:
                     _log_err("auto-wms-fit", exc)
 
             _timed(self.timing_log, "save_wms_fit", _save_wms_processed, harmonic="1f", frame_id=cid)
+            wms_fit_s = time.perf_counter() - t_wms0
+            LATEST_TIMING_TRACKER.record_processing("wms_fit", wms_fit_s)
+        LATEST_TIMING_TRACKER.record_processing("processing_total", time.perf_counter() - t_proc_start)
         self.saved_folders.append(tdir)
         _prune_folders(self.saved_folders)
         self._last_cycle = cid
@@ -2257,7 +2497,10 @@ def run_capture(
         final_details = details or f"mode={capture_mode}; roll={roll_to_trough}; warm={reused_session}; valid_cycles={session_cycles}"
         total_s = timing_log.finish(status, final_details)
         try:
-            _write_timing_reports(universal_root, task_id, status, cycle_count, len(saved_folders), total_s, final_details)
+            _write_timing_reports(
+                universal_root, task_id, status, cycle_count, len(saved_folders), total_s, final_details,
+                print_summary=True,
+            )
         except Exception as exc:
             _log_err("timing-report", exc)
     if status == "failed":

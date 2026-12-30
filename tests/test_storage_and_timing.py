@@ -74,19 +74,36 @@ def test_timing_log_and_report_generation(tmp_path: Path) -> None:
 
     log = app.TimingLog(tmp_path / "task_timing.csv", "unit_task")
     log.record("raw_frame_acquisition", 0.32, harmonic="1f", frame_id=1)
+    log.record("save_averaged_frame", 0.015, harmonic="1f", frame_id=1)
+    log.record("save_raw_frame", 0.010, harmonic="1f", frame_id=1)
+    log.record("save_wms_fit", 0.720, harmonic="1f", frame_id=1)
+    log.record("save_wms_fit", 0.290, harmonic="1f", frame_id=2)
     total_s = log.finish("completed", "ok")
     assert total_s >= 0.0
 
-    app._write_timing_reports(
-        tmp_path, "unit_task", "completed", completed_cycles=1, kept_folders=1, total_elapsed_s=total_s, details="ok"
+    payload = app._write_timing_reports(
+        tmp_path, "unit_task", "completed", completed_cycles=2, kept_folders=2, total_elapsed_s=total_s, details="ok"
     )
     summary = json.loads((tmp_path / "timing_summary.json").read_text(encoding="utf-8"))
     assert summary["task_id"] == "unit_task"
     assert summary["status"] == "completed"
     assert np.isclose(summary["avg_1f_acq_s"], 0.32)
     assert np.isclose(summary["avg_2f_acq_s"], 0.33)
+    assert np.isclose(summary["avg_cycle_acq_s"], 0.65)
+    assert summary["wms_fit_count"] == 2
+    assert np.isclose(summary["avg_wms_fit_s"], 0.505)
+    assert np.isclose(summary["steady_wms_fit_s"], 0.290)
+    assert summary["avg_total_processing_s"] > 0.5
+    assert np.isclose(summary["avg_total_cycle_with_processing_s"], payload["avg_cycle_acq_s"] + payload["avg_total_processing_s"])
+    assert "stage_stats" in summary and "save_wms_fit" in summary["stage_stats"]
     assert (tmp_path / "timing_summary.csv").exists()
     assert (tmp_path / "task_timing.csv").exists()
+    report_md = (tmp_path / "timing_report.md").read_text(encoding="utf-8")
+    assert "End-to-End Summary" in report_md
+    assert "WMS-1f Processing" in report_md
+    assert "Per-Stage Timing Breakdown" in report_md
+    lbl = app._format_avg_timing_label(app.LATEST_TIMING_TRACKER.snapshot())
+    assert "Acq —" in lbl and "Proc —" in lbl
 
 
 def test_async_disk_writer_writes_all_outputs_and_flushes(tmp_path: Path) -> None:
