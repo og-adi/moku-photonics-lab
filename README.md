@@ -132,14 +132,16 @@ See the visual chart above ([assets/single_vs_dual_timing.png](assets/single_vs_
 
 | What You Care About | `single` Mode | `dual` Mode (Recommended) | Plain-English Takeaway |
 | --- | ---: | ---: | --- |
-| **Time per `1f + 2f` cycle** | `1.16 s` | **`0.55–0.73 s`** | `dual` is **`1.6–2.1×` faster** (no LO switching) |
-| **Background processing / frame** | `~0.53 s` | **`~0.53 s`** | `38 ms` disk (8 files) + `494 ms` WMS fit & PNG — **hidden behind acquisition** |
-| **100-frame rolling CSV flush** | `4.2 ms` | **`4.2 ms`** | Down from `559 ms` (**`133×` faster**, cached every 50 cycles) |
+| **Acquisition (`1f + 2f`)** | `1.16 s` | **`0.55 s`** *(0.55–0.73 s)* | `dual` is **`1.6–2.1×` faster** (no LO switching) |
+| **Processing (`Disk + WMS & PNG`)** | `~0.53 s`* | **`0.53 s`** | `38 ms` disk (8 files) + `494 ms` WMS fit & PNG |
+| **Final Total / Cycle *(Live, Overlapped)*** | **`~1.16 s`** | **`~0.55 s`** | Background processing finishes **before** the next frame arrives |
+| **Final Total / Cycle *(Sequential `Acq + Proc`)*** | **`~1.69 s`** | **`1.08 s`** | Measured back-to-back sum (`1,084 ms` in `dual`) |
+| **100-frame rolling CSV flush** | `4.2 ms` | **`4.2 ms`** | Down from `559 ms` (**`133×` faster**, every 50 cycles) |
 | **Live GUI plot update** | `13 ms` | **`13 ms`** | Smooth `60 fps` blitted glide (down from `160 ms`) |
 | **Startup / Stop → Start** | `9.3 s` / **`< 0.5 s`** | `~12–15 s` / **`< 0.5 s`** | Warm session stays alive until you click **Disconnect** |
 | **Input 1 & Trigger** | Live every frame (`Normal` peak lock) | Cal ref (`Auto` peak lock + xcorr) | Pick `single` for live `Input 1`; `dual` for speed |
 
-*(Measured on Moku:Go across Dec 23–30, 2026. Latest live `dual` run `20261230_181955_078663`: 35 cycles in `42.95 s`, `0.815 cyc/s` incl. cold start and 10-cycle safety checks.)*
+*(\*`single` acquisition is from the Dec 23 live run; `dual` acquisition `552.05 ms` and background processing `531.73 ms` are from the latest Dec 30 live run `20261230_181955_078663`: 35 cycles in `42.95 s` incl. cold start and 10-cycle safety checks.)*
 
 ---
 
